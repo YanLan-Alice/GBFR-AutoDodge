@@ -9,7 +9,7 @@ using Reloaded.Mod.Interfaces.Internal;
 namespace GBFR.AutoDodge;
 
 /// <summary>
-/// v0.4 experimental auto perfect-dodge.
+/// v0.6 experimental auto perfect-dodge.
 ///
 /// How it works:
 ///  * The game's "player receives a hit" function is hooked. Perfect dodge is resolved inside that
@@ -92,6 +92,58 @@ public sealed unsafe class Mod : IMod
     private nint _playerStatusComp;      // comp of the last player that received a hit
     private double _invincibleUntil;      // from status 6 / 9 granted to that comp
     private double _cooldownUntil;
+    private sealed class Grant
+    {
+        public double Time;
+        public int Id, U6, U7;
+        public nint Owner;
+        public float Duration;
+        public byte[] Param = Array.Empty<byte>();
+        public byte F10, F11, F12, F13, F14, F15;
+    }
+
+    private readonly List<Grant> _recent = new();      // player grants of the last moments
+    private List<Grant>? _template;                     // what one real perfect dodge grants
+    private nint _templateComp;
+    private double _learnUntil = -1;
+    private bool _replaying;
+    private nint _paramBuf;
+
+    private int _traces;
+    private static long s_textStart, s_textEnd;
+
+    [DllImport("kernel32.dll")]
+    private static extern void GetCurrentThreadStackLimits(out nint low, out nint high);
+
+    /// Scans the raw thread stack for return addresses into the game's .text section.
+    private static string StackScan()
+    {
+        byte probe = 0;
+        nint sp = (nint)(&probe);
+        GetCurrentThreadStackLimits(out _, out var high);
+        var sb = new StringBuilder();
+        int found = 0;
+        long end = Math.Min((long)high, (long)sp + 0x20000);
+        for (long a = ((long)sp + 7) & ~7L; a + 8 <= end && found < 40; a += 8)
+        {
+            long ra = *(long*)a;
+            if (ra < s_textStart + 6 || ra >= s_textEnd) continue;
+            byte* r = (byte*)ra;
+            string kind;
+            if (r[-5] == 0xE8)
+                kind = $"->+{ra + *(int*)(r - 4) - s_base:X}";
+            else if (r[-6] == 0xFF && r[-5] == 0x15) kind = "->[rip]";
+            else if (r[-2] == 0xFF && (r[-1] & 0xF8) == 0xD0) kind = "->reg";
+            else if (r[-3] == 0xFF && (r[-2] & 0x38) == 0x10) kind = $"->[r+0x{r[-1]:X}]";
+            else if (r[-6] == 0xFF && (r[-5] & 0x38) == 0x10) kind = $"->[r+0x{*(int*)(r - 4):X}]";
+            else if (r[-2] == 0xFF && (r[-1] & 0x38) == 0x10) kind = "->[r]";
+            else continue;
+            sb.Append($" +{ra - s_base:X}{kind}");
+            found++;
+        }
+        return sb.ToString();
+    }
+
     private double _holdUntil;
     private int _held;
     private double _lastIntervention = -100;
@@ -114,7 +166,7 @@ public sealed unsafe class Mod : IMod
         {
             var dir = loader.GetDirectoryForModId(ModId);
             _file = new StreamWriter(Path.Combine(dir, "autododge_log.txt"), append: false, new UTF8Encoding(false)) { AutoFlush = true };
-            Write($"# GBFR AutoDodge v0.4 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            Write($"# GBFR AutoDodge v0.6 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
             LoadConfig(Path.Combine(dir, "autododge.ini"));
 
             if (loader.GetController<Reloaded.Hooks.ReloadedII.Interfaces.IReloadedHooks>() is not { } controller ||
@@ -133,6 +185,8 @@ public sealed unsafe class Mod : IMod
                 Log("could not read .text section; mod disabled.");
                 return;
             }
+            s_textStart = (long)text;
+            s_textEnd = (long)text + textSize;
 
             if (!TryLocateAddStatus(text, textSize, StatusUprightPlus, out var as1) ||
                 !TryLocateAddStatus(text, textSize, StatusReversedPlus, out var as2) || as1 != as2)
@@ -184,6 +238,15 @@ public sealed unsafe class Mod : IMod
         _playerStatusComp = target + StatusComponentOffset;
 
         string reason = Decide(now);
+        if (reason == "INTERVENE" && _template != null && _templateComp == _playerStatusComp)
+        {
+            _lastIntervention = now;
+            PressDodge();
+            ReplayPerfectDodge();
+            _cooldownUntil = now + _cooldown;
+            Write($"GRANT {name} 攔下命中、按下閃避，並給予精準閃避效果（{_template.Count} 項狀態），冷卻 {_cooldown}s");
+            return 0;
+        }
         if (reason == "INTERVENE")
         {
             _lastIntervention = now;
@@ -232,6 +295,40 @@ public sealed unsafe class Mod : IMod
         {
             bool player = comp != 0 && comp == _playerStatusComp;
             var now = Now;
+            if (player && !_replaying)
+            {
+                var g = new Grant
+                {
+                    Time = now, Id = statusId, U6 = unk6, U7 = unk7, Owner = owner, Duration = duration,
+                    F10 = f10, F11 = f11, F12 = f12, F13 = f13, F14 = f14, F15 = f15,
+                };
+                long len = (long)paramEnd - (long)paramBegin;
+                if (paramBegin != 0 && len > 0 && len <= 256)
+                {
+                    g.Param = new byte[len];
+                    Marshal.Copy(paramBegin, g.Param, 0, (int)len);
+                }
+                if (statusId is StatusInvincible or StatusBarrier && _traces < 30)
+                {
+                    _traces++;
+                    Write($"TRACE id={statusId} {StackScan()}");
+                }
+                _recent.RemoveAll(r => now - r.Time > 0.08);
+                _recent.Add(g);
+                if (statusId == StatusInvincible && duration > 0 && duration < 100)
+                {
+                    // a real perfect dodge: remember everything granted around it
+                    _template = new List<Grant>(_recent);
+                    _templateComp = comp;
+                    _learnUntil = now + 0.08;
+                }
+                else if (_template != null && now <= _learnUntil && !_template.Contains(g))
+                {
+                    _template.Add(g);
+                }
+                if (_template != null && now <= _learnUntil)
+                    Write($"LEARN 記住精準閃避效果：{string.Join(", ", _template.Select(t => $"id={t.Id} dur={t.Duration:0.##}"))}");
+            }
             if (player && (statusId == StatusInvincible || statusId == StatusIllusion) && duration > 0 && duration < 1000)
             {
                 _invincibleUntil = Math.Max(_invincibleUntil, now + duration);
@@ -258,6 +355,32 @@ public sealed unsafe class Mod : IMod
         return _addStatusHook!.OriginalFunction(
             comp, outHandle, statusId, owner, duration, unk6, unk7, paramBegin, paramEnd,
             f10, f11, f12, f13, f14, f15);
+    }
+
+    private void ReplayPerfectDodge()
+    {
+        if (_template == null) return;
+        if (_paramBuf == 0) _paramBuf = Marshal.AllocHGlobal(512);
+        byte* outBuf = stackalloc byte[0x100];
+        _replaying = true;
+        try
+        {
+            foreach (var g in _template)
+            {
+                new Span<byte>(outBuf, 0x100).Clear();
+                nint pb = 0, pe = 0;
+                if (g.Param.Length > 0)
+                {
+                    Marshal.Copy(g.Param, 0, _paramBuf, g.Param.Length);
+                    pb = _paramBuf; pe = _paramBuf + g.Param.Length;
+                }
+                _addStatusHook!.OriginalFunction(_templateComp, (nint)outBuf, g.Id, g.Owner, g.Duration, g.U6, g.U7,
+                    pb, pe, g.F10, g.F11, g.F12, g.F13, g.F14, g.F15);
+                if (g.Id == StatusInvincible)
+                    _invincibleUntil = Math.Max(_invincibleUntil, Now + g.Duration);
+            }
+        }
+        finally { _replaying = false; }
     }
 
     // ---- input -----------------------------------------------------------------
