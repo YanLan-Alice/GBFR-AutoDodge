@@ -72,7 +72,15 @@ public sealed unsafe class Mod : IMod
     };
 
     // ---- config ---------------------------------------------------------------
-    private bool _enabled = true;
+    private enum AutoMode { Dodge, Guard, Off }
+    private volatile int _mode = (int)AutoMode.Dodge;
+    private AutoMode Mode => (AutoMode)_mode;
+    private bool _enabled => Mode == AutoMode.Dodge;
+    private string _guardKeyName = "R";
+    private int _guardVk = 'R';
+    private double _lastManualGuard = -100;
+    private int _guardTraces;
+    private bool _overlay = true;
     private string _dodgeKeyName = "Shift";
     private int _dodgeVk = 0x10;
     private double _cooldown = 2.0;
@@ -169,7 +177,7 @@ public sealed unsafe class Mod : IMod
         {
             var dir = loader.GetDirectoryForModId(ModId);
             _file = new StreamWriter(Path.Combine(dir, "autododge_log.txt"), append: false, new UTF8Encoding(false)) { AutoFlush = true };
-            Write($"# GBFR AutoDodge v0.10 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            Write($"# GBFR AutoDodge v0.11 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
             LoadConfig(Path.Combine(dir, "autododge.ini"));
 
             if (loader.GetController<Reloaded.Hooks.ReloadedII.Interfaces.IReloadedHooks>() is not { } controller ||
@@ -219,7 +227,8 @@ public sealed unsafe class Mod : IMod
             new Thread(KeyLoop) { IsBackground = true, Name = "AutoDodgeKeys" }.Start();
             var info = $"hit=+0x{(long)hitFn - s_base:X} receive=+0x{(long)receiveFn - s_base:X} " +
                        $"AddStatus=+0x{(long)as1 - s_base:X} comp=+0x{_dodgeCompOffset:X} slot=0x{_windowSlot:X} ctrl=0x{_controlSlot:X} actor={_actorOffset}";
-            Log($"ready. {info} dodgeKey={_dodgeKeyName} auto-dodge={(_enabled ? "ON" : "OFF")} (F10 切換, F9 標記)");
+            Log($"ready. {info} dodgeKey={_dodgeKeyName} mode={ModeText()} (F10 切換模式, F9 標記)");
+            if (_overlay) new Thread(OverlayLoop) { IsBackground = true, Name = "AutoDodgeOverlay" }.Start();
             Write($"# {info} dodgeKey={_dodgeKeyName}");
         }
         catch (Exception ex)
@@ -302,9 +311,21 @@ public sealed unsafe class Mod : IMod
     {
         var now = Now;
         string reason = Decide(now);
+        if (reason != "INTERVENE" && now - _lastManualGuard < 1.0)
+        {
+            ulong gf = 0;
+            try { gf = *(ulong*)(hit + 0xE8); } catch { }
+            byte before = 0;
+            try { before = *(byte*)(hit + 0x15B); } catch { }
+            var r = _receiveHook!.OriginalFunction(self, hit, a3, a4);
+            string tail = "";
+            try { for (int i = 0x150; i < 0x168; i++) tail += (*(byte*)(hit + i)).ToString("X2"); } catch { }
+            Write($"GHIT 格擋鍵按下 {now - _lastManualGuard:0.000}s 後受擊  hitflags=0x{gf:X} ret=0x{r:X} 15B:{before}->{tail}");
+            return r;
+        }
         if (reason != "INTERVENE")
         {
-            if (reason != "invincible")
+            if (reason != "invincible" && reason != "off")
             {
                 ulong f = 0;
                 try { f = *(ulong*)(hit + 0xE8); } catch { }
@@ -392,7 +413,7 @@ public sealed unsafe class Mod : IMod
 
     private static string ReasonText(string r) => r switch
     {
-        "off" => "自動閃避已關閉",
+        "off" => "目前不是自動閃避模式",
         "stunned" => "昏厥中",
         "cooldown" => "冷卻中",
         "manual-dodge" => "你剛按了閃避鍵",
@@ -415,6 +436,11 @@ public sealed unsafe class Mod : IMod
             }
             if (player && statusId == StatusStun && duration > 0 && duration < 1000)
                 _stunUntil = Math.Max(_stunUntil, Now + duration);
+            if (player && Now - _lastManualGuard < 1.0 && _guardTraces < 60)
+            {
+                _guardTraces++;
+                Write($"GSTAT id={statusId} dur={duration:0.##} hit={(t_inHit ? 1 : 0)} recv={(t_inReceive ? 1 : 0)} {StackScan()}");
+            }
             if (player && _traces < 40 && (statusId == StatusStun || statusId == 2 || statusId == 1016 || statusId == 1017))
             {
                 _traces++;
@@ -497,6 +523,15 @@ public sealed unsafe class Mod : IMod
         SendInput(1, &input, sizeof(INPUT));
     }
 
+    private bool _guardDown;
+
+    private string ModeText() => Mode switch
+    {
+        AutoMode.Dodge => "自動閃避",
+        AutoMode.Guard => "自動格擋（收集資料中）",
+        _ => "自動：關閉",
+    };
+
     private void KeyLoop()
     {
         const int VK_F9 = 0x78, VK_F10 = 0x79;
@@ -506,6 +541,13 @@ public sealed unsafe class Mod : IMod
             var now = Now;
             if ((GetAsyncKeyState(_dodgeVk) & 0x8000) != 0 && now - _lastInjection > 0.3)
                 _lastManualDodge = now;
+            bool g = (GetAsyncKeyState(_guardVk) & 0x8000) != 0;
+            if (g && !_guardDown && now - _lastInjection > 0.3)
+            {
+                _lastManualGuard = now;
+                Write($"GUARD 你按了格擋鍵 ({_guardKeyName})");
+            }
+            _guardDown = g;
 
             bool n9 = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
             if (n9 && !f9)
@@ -519,13 +561,181 @@ public sealed unsafe class Mod : IMod
             bool n10 = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
             if (n10 && !f10)
             {
-                _enabled = !_enabled;
-                Write($"======== 自動閃避 {(_enabled ? "開啟" : "關閉")} ========");
-                Log($"自動閃避 {(_enabled ? "開啟" : "關閉")}");
+                _mode = (_mode + 1) % 3;
+                Write($"======== 模式：{ModeText()} ========");
+                Log($"模式：{ModeText()}");
+                _overlayDirty = true;
             }
             f10 = n10;
 
             Thread.Sleep(15);
+        }
+    }
+
+    // ---- overlay (only drawn on your own screen) -------------------------------
+
+    private volatile bool _overlayDirty = true;
+    private WndProcFn? _wndProc;
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate nint WndProcFn(nint hwnd, uint msg, nint wParam, nint lParam);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct WNDCLASSEXW
+    {
+        public uint cbSize, style;
+        public nint lpfnWndProc;
+        public int cbClsExtra, cbWndExtra;
+        public nint hInstance, hIcon, hCursor, hbrBackground;
+        public string? lpszMenuName;
+        public string lpszClassName;
+        public nint hIconSm;
+    }
+
+    [StructLayout(LayoutKind.Sequential)] private struct RECT { public int left, top, right, bottom; }
+    [StructLayout(LayoutKind.Sequential)] private struct POINT { public int x, y; }
+    [StructLayout(LayoutKind.Sequential)] private struct MSG { public nint hwnd; public uint message; public nint wParam, lParam; public uint time; public POINT pt; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PAINTSTRUCT
+    {
+        public nint hdc; public int fErase; public RECT rcPaint; public int fRestore, fIncUpdate;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 32)] public byte[] rgbReserved;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern ushort RegisterClassExW(ref WNDCLASSEXW wc);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern nint CreateWindowExW(uint exStyle, string cls, string name, uint style, int x, int y, int w, int h, nint parent, nint menu, nint inst, nint param);
+    [DllImport("user32.dll")] private static extern nint DefWindowProcW(nint hwnd, uint msg, nint wParam, nint lParam);
+    [DllImport("user32.dll")] private static extern bool SetLayeredWindowAttributes(nint hwnd, uint key, byte alpha, uint flags);
+    [DllImport("user32.dll")] private static extern bool PeekMessageW(out MSG msg, nint hwnd, uint min, uint max, uint remove);
+    [DllImport("user32.dll")] private static extern bool TranslateMessage(ref MSG msg);
+    [DllImport("user32.dll")] private static extern nint DispatchMessageW(ref MSG msg);
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(nint hwnd, nint after, int x, int y, int w, int h, uint flags);
+    [DllImport("user32.dll")] private static extern bool ShowWindow(nint hwnd, int cmd);
+    [DllImport("user32.dll")] private static extern bool InvalidateRect(nint hwnd, nint rect, bool erase);
+    [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint hwnd, out uint pid);
+    [DllImport("user32.dll")] private static extern bool GetClientRect(nint hwnd, out RECT r);
+    [DllImport("user32.dll")] private static extern bool ClientToScreen(nint hwnd, ref POINT p);
+    [DllImport("user32.dll")] private static extern nint BeginPaint(nint hwnd, out PAINTSTRUCT ps);
+    [DllImport("user32.dll")] private static extern bool EndPaint(nint hwnd, ref PAINTSTRUCT ps);
+    [DllImport("user32.dll")] private static extern int FillRect(nint hdc, ref RECT r, nint brush);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int DrawTextW(nint hdc, string text, int len, ref RECT r, uint fmt);
+    [DllImport("gdi32.dll")] private static extern nint CreateSolidBrush(uint color);
+    [DllImport("gdi32.dll", CharSet = CharSet.Unicode)]
+    private static extern nint CreateFontW(int h, int w, int esc, int orient, int weight, uint italic, uint underline, uint strike,
+        uint charset, uint outPrec, uint clipPrec, uint quality, uint pitch, string face);
+    [DllImport("gdi32.dll")] private static extern nint SelectObject(nint hdc, nint obj);
+    [DllImport("gdi32.dll")] private static extern int SetBkMode(nint hdc, int mode);
+    [DllImport("gdi32.dll")] private static extern uint SetTextColor(nint hdc, uint color);
+    [DllImport("kernel32.dll")] private static extern nint GetModuleHandleW(nint name);
+
+    private const uint KeyColor = 0x00010101;   // this colour is see-through
+    private nint _font, _keyBrush;
+
+    private static uint Rgb(int r, int g, int b) => (uint)(r | (g << 8) | (b << 16));
+
+    private nint OverlayWndProc(nint hwnd, uint msg, nint wParam, nint lParam)
+    {
+        if (msg == 0x000F) // WM_PAINT
+        {
+            var hdc = BeginPaint(hwnd, out var ps);
+            GetClientRect(hwnd, out var rc);
+            FillRect(hdc, ref rc, _keyBrush);
+            SetBkMode(hdc, 1);
+            SelectObject(hdc, _font);
+            var (text, color) = Mode switch
+            {
+                AutoMode.Dodge => ("◆ 自動閃避", Rgb(80, 220, 255)),
+                AutoMode.Guard => ("■ 自動格擋（收集資料中）", Rgb(255, 170, 40)),
+                _ => ("○ 自動：關閉", Rgb(170, 170, 170)),
+            };
+            // dark outline so the text stays readable on bright scenes
+            SetTextColor(hdc, Rgb(10, 10, 10));
+            for (int dx = -2; dx <= 2; dx += 2)
+                for (int dy = -2; dy <= 2; dy += 2)
+                {
+                    if (dx == 0 && dy == 0) continue;
+                    var r2 = new RECT { left = rc.left + 6 + dx, top = rc.top + 4 + dy, right = rc.right, bottom = rc.bottom };
+                    DrawTextW(hdc, text, -1, ref r2, 0x0020 | 0x0100);
+                }
+            SetTextColor(hdc, color);
+            var r1 = new RECT { left = rc.left + 6, top = rc.top + 4, right = rc.right, bottom = rc.bottom };
+            DrawTextW(hdc, text, -1, ref r1, 0x0020 | 0x0100);
+            EndPaint(hwnd, ref ps);
+            return 0;
+        }
+        if (msg == 0x0014) return 1; // WM_ERASEBKGND
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    private static nint FindGameWindow()
+    {
+        nint fg = GetForegroundWindow();
+        if (fg == 0) return 0;
+        GetWindowThreadProcessId(fg, out var pid);
+        return pid == (uint)Environment.ProcessId ? fg : 0;
+    }
+
+    private void OverlayLoop()
+    {
+        try
+        {
+            _wndProc = OverlayWndProc;
+            _keyBrush = CreateSolidBrush(KeyColor);
+            _font = CreateFontW(-26, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 3 /*NONANTIALIASED*/, 0, "Microsoft JhengHei");
+            var wc = new WNDCLASSEXW
+            {
+                cbSize = (uint)Marshal.SizeOf<WNDCLASSEXW>(),
+                lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_wndProc),
+                hInstance = GetModuleHandleW(0),
+                lpszClassName = "GBFRAutoDodgeOverlay",
+            };
+            RegisterClassExW(ref wc);
+            const uint exStyle = 0x00080000 /*LAYERED*/ | 0x00000020 /*TRANSPARENT*/ | 0x00000008 /*TOPMOST*/
+                                 | 0x00000080 /*TOOLWINDOW*/ | 0x08000000 /*NOACTIVATE*/;
+            nint hwnd = CreateWindowExW(exStyle, "GBFRAutoDodgeOverlay", "", 0x80000000 /*POPUP*/, 0, 0, 420, 44, 0, 0, wc.hInstance, 0);
+            if (hwnd == 0) { Write("# overlay: 無法建立視窗"); return; }
+            SetLayeredWindowAttributes(hwnd, KeyColor, 255, 0x1 /*COLORKEY*/);
+            bool shown = false;
+            int lastX = int.MinValue, lastY = int.MinValue;
+            while (true)
+            {
+                while (PeekMessageW(out var m, 0, 0, 0, 1))
+                {
+                    TranslateMessage(ref m);
+                    DispatchMessageW(ref m);
+                }
+                nint game = FindGameWindow();
+                if (game != 0 && game != hwnd)
+                {
+                    GetClientRect(game, out var cr);
+                    var pt = new POINT { x = 0, y = 0 };
+                    ClientToScreen(game, ref pt);
+                    int x = pt.x + 16, y = pt.y + Math.Max(8, (cr.bottom - cr.top) / 40);
+                    if (!shown || x != lastX || y != lastY)
+                    {
+                        SetWindowPos(hwnd, -1 /*TOPMOST*/, x, y, 420, 44, 0x0010 /*NOACTIVATE*/ | 0x0040 /*SHOW*/);
+                        lastX = x; lastY = y; shown = true;
+                        _overlayDirty = true;
+                    }
+                }
+                else if (shown && GetForegroundWindow() != hwnd)
+                {
+                    ShowWindow(hwnd, 0);
+                    shown = false;
+                }
+                if (_overlayDirty && shown)
+                {
+                    _overlayDirty = false;
+                    InvalidateRect(hwnd, 0, true);
+                }
+                Thread.Sleep(50);
+            }
+        }
+        catch (Exception ex)
+        {
+            Write($"# overlay error: {ex.Message}");
         }
     }
 
@@ -546,8 +756,12 @@ public sealed unsafe class Mod : IMod
                 "; 自動精準閃避 設定\n" +
                 "; DodgeKey：遊戲裡的閃避鍵。可填 RButton LButton MButton XButton1 XButton2 Space Shift LShift Ctrl Alt Tab，或單一英文字母/數字\n" +
                 "DodgeKey=Shift\n" +
-                "; 啟動時是否開啟（遊戲中可按 F10 切換）\n" +
-                "Enabled=true\n" +
+                "; GuardKey：遊戲裡的格擋鍵\n" +
+                "GuardKey=R\n" +
+                "; Mode：啟動時的模式 dodge / guard / off（遊戲中按 F10 依序切換）\n" +
+                "Mode=dodge\n" +
+                "; Overlay：遊戲畫面左上角顯示目前模式（只有你看得到）\n" +
+                "Overlay=true\n" +
                 "; 成功精準閃避後的冷卻秒數\n" +
                 "Cooldown=2\n", new UTF8Encoding(false));
         }
@@ -563,7 +777,15 @@ public sealed unsafe class Mod : IMod
                     if (KeyNames.TryGetValue(v, out var vk)) { _dodgeVk = vk; _dodgeKeyName = v; }
                     else if (v.Length == 1 && char.IsLetterOrDigit(v[0])) { _dodgeVk = char.ToUpperInvariant(v[0]); _dodgeKeyName = v.ToUpperInvariant(); }
                     break;
-                case "enabled": _enabled = !v.Equals("false", StringComparison.OrdinalIgnoreCase) && v != "0"; break;
+                case "enabled": if (v.Equals("false", StringComparison.OrdinalIgnoreCase) || v == "0") _mode = (int)AutoMode.Off; break;
+                case "mode":
+                    _mode = v.ToLowerInvariant() switch { "guard" => (int)AutoMode.Guard, "off" => (int)AutoMode.Off, _ => (int)AutoMode.Dodge };
+                    break;
+                case "overlay": _overlay = !(v.Equals("false", StringComparison.OrdinalIgnoreCase) || v == "0"); break;
+                case "guardkey":
+                    if (KeyNames.TryGetValue(v, out var gk)) { _guardVk = gk; _guardKeyName = v; }
+                    else if (v.Length == 1 && char.IsLetterOrDigit(v[0])) { _guardVk = char.ToUpperInvariant(v[0]); _guardKeyName = v.ToUpperInvariant(); }
+                    break;
                 case "cooldown": if (double.TryParse(v, out var c) && c >= 0) _cooldown = c; break;
             }
         }
