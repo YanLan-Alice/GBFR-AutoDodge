@@ -1,0 +1,28 @@
+{
+  "ModId": "gbfr.autododge",
+  "ModName": "自動精準閃避（v0.1 偵測版）",
+  "ModAuthor": "雁南 & Claude",
+  "ModVersion": "0.1.0",
+  "ModDescription": "v0.1 偵測版：不改變遊戲行為，只記錄玩家角色受到傷害、獲得狀態的資料到 autododge_log.txt，用來分析並製作自動精準閃避功能。按 F9 可在記錄裡插入編號標記。",
+  "ModDll": "GBFR.AutoDodge.dll",
+  "ModIcon": "",
+  "ModR2RManagedDll32": "",
+  "ModR2RManagedDll64": "",
+  "ModNativeDll32": "",
+  "ModNativeDll64": "",
+  "Tags": [],
+  "CanUnload": false,
+  "HasExports": false,
+  "IsLibrary": false,
+  "ReleaseMetadataFileName": "gbfr.autododge.ReleaseMetadata.json",
+  "PluginData": {},
+  "IsUniversalMod": false,
+  "ModDependencies": [
+    "reloaded.sharedlib.hooks"
+  ],
+  "OptionalDependencies": [],
+  "SupportedAppId": [
+    "granblue_fantasy_relink.exe"
+  ],
+  "ProjectUrl": ""
+}
