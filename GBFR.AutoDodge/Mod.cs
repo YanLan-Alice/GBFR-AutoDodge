@@ -200,7 +200,7 @@ public sealed unsafe class Mod : IMod
         {
             var dir = loader.GetDirectoryForModId(ModId);
             _file = new StreamWriter(Path.Combine(dir, "autododge_log.txt"), append: false, new UTF8Encoding(false)) { AutoFlush = true };
-            Write($"# GBFR AutoDodge v0.13 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            Write($"# GBFR AutoDodge v0.14 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
             LoadConfig(Path.Combine(dir, "autododge.ini"));
 
             if (loader.GetController<Reloaded.Hooks.ReloadedII.Interfaces.IReloadedHooks>() is not { } controller ||
@@ -259,7 +259,7 @@ public sealed unsafe class Mod : IMod
             new Thread(KeyLoop) { IsBackground = true, Name = "AutoDodgeKeys" }.Start();
             var info = $"hit=+0x{(long)hitFn - s_base:X} receive=+0x{(long)receiveFn - s_base:X} " +
                        $"AddStatus=+0x{(long)as1 - s_base:X} comp=+0x{_dodgeCompOffset:X} slot=0x{_windowSlot:X} ctrl=0x{_controlSlot:X} actor={_actorOffset}";
-            Log($"ready. {info} dodgeKey={_dodgeKeyName} mode={ModeText()} (F10 切換模式, ` 開關, F9 標記)");
+            Log($"ready. {info} dodgeKey={_dodgeKeyName} mode={ModeText()} (F10 切換模式, ` 點按開關／長按切換閃避格擋, F9 標記)");
             if (_overlay) new Thread(OverlayLoop) { IsBackground = true, Name = "AutoDodgeOverlay" }.Start();
             Write($"# {info} dodgeKey={_dodgeKeyName}");
         }
@@ -692,7 +692,8 @@ public sealed unsafe class Mod : IMod
     private void KeyLoop()
     {
         const int VK_F9 = 0x78, VK_F10 = 0x79, VK_BACKTICK = 0xC0;
-        bool f9 = false, f10 = false, bt = false;
+        bool f9 = false, f10 = false, bt = false, btLongDone = false;
+        double btDownAt = 0;
         while (true)
         {
             var now = Now;
@@ -725,13 +726,24 @@ public sealed unsafe class Mod : IMod
             }
             f10 = n10;
 
-            // ` key: one-press off / back on (returns to the last mode that was on)
+            // ` key: tap = off / back on (last mode), hold 0.4 s = switch dodge <-> guard (and turn on)
             bool nbt = (GetAsyncKeyState(VK_BACKTICK) & 0x8000) != 0;
-            if (nbt && !bt)
+            if (nbt && !bt) { btDownAt = now; btLongDone = false; }
+            if (nbt && !btLongDone && now - btDownAt >= 0.4)
+            {
+                btLongDone = true;
+                int cur = Mode == AutoMode.Off ? _lastActiveMode : _mode;
+                _mode = cur == (int)AutoMode.Guard ? (int)AutoMode.Dodge : (int)AutoMode.Guard;
+                _lastActiveMode = _mode;
+                Write($"======== 模式：{ModeText()}（` 長按） ========");
+                Log($"模式：{ModeText()}");
+                _overlayDirty = true;
+            }
+            if (!nbt && bt && !btLongDone)
             {
                 if (Mode == AutoMode.Off) _mode = _lastActiveMode;
                 else { _lastActiveMode = _mode; _mode = (int)AutoMode.Off; }
-                Write($"======== 模式：{ModeText()}（` 鍵） ========");
+                Write($"======== 模式：{ModeText()}（` 點按） ========");
                 Log($"模式：{ModeText()}");
                 _overlayDirty = true;
             }
