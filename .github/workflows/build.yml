@@ -1,0 +1,27 @@
+name: build
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Build
+        run: dotnet build GBFR.AutoDodge/GBFR.AutoDodge.csproj -c Release -o out/gbfr.autododge
+
+      - name: Remove debug files
+        shell: pwsh
+        run: Get-ChildItem out -Recurse -Include *.pdb | Remove-Item
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gbfr.autododge
+          path: out/
