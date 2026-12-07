@@ -126,6 +126,8 @@ public sealed unsafe class Mod : IMod
     private int _actorOffset;    // receive-hit 'this' + actorOffset = actor (negative)
     private int _dodgeCompOffset; // receive-hit 'this' + offset = dodge component
     private int _windowSlot;      // vtable slot of IsInPerfectDodgeWindow
+    private int _statusListOff;   // receive-hit 'this' + off = begin/end of the active status list
+    private int _statusIdOff;     // status object + off = status id
     private int _controlSlot;     // vtable slot (on the receive-hit 'this') that is non-zero for the player-controlled character
     private readonly Dictionary<nint, nint> _controlSeen = new();
 
@@ -200,7 +202,7 @@ public sealed unsafe class Mod : IMod
         {
             var dir = loader.GetDirectoryForModId(ModId);
             _file = new StreamWriter(Path.Combine(dir, "autododge_log.txt"), append: false, new UTF8Encoding(false)) { AutoFlush = true };
-            Write($"# GBFR AutoDodge v0.14 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            Write($"# GBFR AutoDodge v0.16 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
             LoadConfig(Path.Combine(dir, "autododge.ini"));
 
             if (loader.GetController<Reloaded.Hooks.ReloadedII.Interfaces.IReloadedHooks>() is not { } controller ||
@@ -258,7 +260,7 @@ public sealed unsafe class Mod : IMod
 
             new Thread(KeyLoop) { IsBackground = true, Name = "AutoDodgeKeys" }.Start();
             var info = $"hit=+0x{(long)hitFn - s_base:X} receive=+0x{(long)receiveFn - s_base:X} " +
-                       $"AddStatus=+0x{(long)as1 - s_base:X} comp=+0x{_dodgeCompOffset:X} slot=0x{_windowSlot:X} ctrl=0x{_controlSlot:X} actor={_actorOffset}";
+                       $"AddStatus=+0x{(long)as1 - s_base:X} comp=+0x{_dodgeCompOffset:X} slot=0x{_windowSlot:X} ctrl=0x{_controlSlot:X} statusList={_statusListOff}/+0x{_statusIdOff:X} actor={_actorOffset}";
             Log($"ready. {info} dodgeKey={_dodgeKeyName} mode={ModeText()} (F10 切換模式, ` 點按開關／長按切換閃避格擋, F9 標記)");
             if (_overlay) new Thread(OverlayLoop) { IsBackground = true, Name = "AutoDodgeOverlay" }.Start();
             Write($"# {info} dodgeKey={_dodgeKeyName}");
@@ -345,6 +347,9 @@ public sealed unsafe class Mod : IMod
         if (Mode == AutoMode.Guard && _guardHook != null)
             return ReceiveGuard(self, hit, a3, a4, now);
         string reason = Decide(now);
+        int st = ActionState(self + _actorOffset);
+        if (reason == "INTERVENE" && CannotAct(st)) reason = "cannot-act";
+        if (reason == "INTERVENE" && HasActiveStatus(self, out var inv)) reason = inv == StatusIllusion ? "illusion" : "invincible-status";
         if (reason != "INTERVENE" && now - _lastManualGuard < 1.0)
         {
             ulong gf = 0;
@@ -363,7 +368,7 @@ public sealed unsafe class Mod : IMod
             {
                 ulong f = 0;
                 try { f = *(ulong*)(hit + 0xE8); } catch { }
-                Write($"PASS 不介入：{ReasonText(reason)}  (hitflags=0x{f:X})");
+                Write($"PASS 不介入：{ReasonText(reason)}  (hitflags=0x{f:X} state=0x{st:X})");
             }
             return _receiveHook!.OriginalFunction(self, hit, a3, a4);
         }
@@ -386,16 +391,54 @@ public sealed unsafe class Mod : IMod
             _cooldownUntil = now + _cooldown;
             bool manual = now - _lastManualDodge < _manualDodgeGrace;
             PressDodge();
-            Write($"OK   遊戲觸發精準閃避，已按下閃避鍵{(manual ? "（你剛自己閃過但沒精準，補閃一次）" : "")}，冷卻 {_cooldown}s  (hitflags=0x{flags:X})");
+            Write($"OK   遊戲觸發精準閃避，已按下閃避鍵{(manual ? "（你剛自己閃過但沒精準，補閃一次）" : "")}，冷卻 {_cooldown}s  (hitflags=0x{flags:X} state=0x{ActionState(self + _actorOffset):X})");
         }
         else
         {
-            Write($"SKIP 遊戲不接受這次精準閃避（不可閃避的攻擊或目前狀態不能閃），照常受擊  (hitflags=0x{flags:X} ret=0x{result:X})");
+            Write($"SKIP 遊戲不接受這次精準閃避（不可閃避的攻擊或目前狀態不能閃），照常受擊  (hitflags=0x{flags:X} ret=0x{result:X} state=0x{ActionState(self + _actorOffset):X})");
         }
         return result;
     }
 
     // ---- auto perfect guard ----------------------------------------------------
+
+    // The game's own "cannot act" range used by the perfect-guard check: (state - 0x30) < 0x19
+    // (knocked down, dead, being revived, ...). Applied to auto-dodge too.
+    private const int ActionStateOffset = 0x15318;
+    private int ActionState(nint actor)
+    {
+        try
+        {
+            if (actor == 0 || _guardCompOff == 0) return -1;
+            nint owner = *(nint*)(actor + _guardCompOff + 0x10);   // same object the perfect-guard check reads
+            return owner != 0 ? *(int*)(owner + ActionStateOffset) : -1;
+        }
+        catch { return -1; }
+    }
+    private static bool CannotAct(int state) => state >= 0 && (uint)(state - 0x30) < 0x19;
+
+    // Reads the player's active statuses directly, so invincibility from any source
+    // (a teammate's shield, skills, sigils) is seen even if it never went through AddStatus.
+    private bool HasActiveStatus(nint self, out int which)
+    {
+        which = 0;
+        if (_statusListOff == 0) return false;
+        try
+        {
+            nint b = *(nint*)(self + _statusListOff);
+            nint e = *(nint*)(self + _statusListOff + 8);
+            if (b == 0 || e < b || e - b > 8 * 512) return false;
+            for (nint p = b; p < e; p += 8)
+            {
+                nint st = *(nint*)p;
+                if (st == 0) continue;
+                int id = *(int*)(st + _statusIdOff);
+                if (id == StatusInvincible || id == StatusIllusion) { which = id; return true; }
+            }
+        }
+        catch { }
+        return false;
+    }
 
     private string DecideGuard(double now)
     {
@@ -412,6 +455,9 @@ public sealed unsafe class Mod : IMod
     private nint ReceiveGuard(nint self, nint hit, nint a3, nint a4, double now)
     {
         string reason = DecideGuard(now);
+        int gst = ActionState(self + _actorOffset);
+        if (reason == "INTERVENE" && CannotAct(gst)) reason = "cannot-act";
+        if (reason == "INTERVENE" && HasActiveStatus(self, out var ginv)) reason = ginv == StatusIllusion ? "illusion" : "invincible-status";
         ulong flags = 0;
         try { flags = *(ulong*)(hit + 0xE8); } catch { }
         if (reason != "INTERVENE")
@@ -573,6 +619,9 @@ public sealed unsafe class Mod : IMod
         "cooldown" => "冷卻中",
         "manual-dodge" => "你剛按了閃避鍵",
         "invincible" => "無敵中",
+        "cannot-act" => "倒地／陣亡／復活中等無法行動的狀態",
+        "invincible-status" => "身上已有無敵（隊友護罩、技能等）",
+        "illusion" => "身上已有幻影",
         _ => r,
     };
 
@@ -1090,6 +1139,29 @@ public sealed unsafe class Mod : IMod
         });
         if (succ < 0 || succ < at || succ - at > 0x100) return false;
         _controlSlot = *(int*)(text + succ + 23);
+
+        // the game's own "is the player invincible" scan of the active-status list:
+        //   48 8B 87 <begin> 48 8B 8F <end> ... 48 83 C0 08 48 39 C8 74 ?? 48 8B 10 48 85 D2 74 ?? 83 7A <idOff> 06 75
+        byte* fstart = text + from + start;
+        for (int i = 0; i < 0x400 && _statusListOff == 0; i++)
+        {
+            byte* q = fstart + i;
+            if (q[0] == 0x48 && q[1] == 0x83 && q[2] == 0xC0 && q[3] == 0x08 && q[4] == 0x48 && q[5] == 0x39 && q[6] == 0xC8 &&
+                q[7] == 0x74 && q[9] == 0x48 && q[10] == 0x8B && q[11] == 0x10 && q[12] == 0x48 && q[13] == 0x85 && q[14] == 0xD2 &&
+                q[15] == 0x74 && q[17] == 0x83 && q[18] == 0x7A && q[20] == 0x06)
+            {
+                for (int k = 8; k < 0x30; k++)
+                {
+                    byte* b = q - k;
+                    if (b[0] == 0x48 && b[1] == 0x8B && b[2] == 0x87 && b[7] == 0x48 && b[8] == 0x8B && b[9] == 0x8F)
+                    {
+                        _statusListOff = *(int*)(b + 3);
+                        _statusIdOff = q[19];
+                        break;
+                    }
+                }
+            }
+        }
 
         _actorOffset = actorOff;
         _dodgeCompOffset = compOff;
