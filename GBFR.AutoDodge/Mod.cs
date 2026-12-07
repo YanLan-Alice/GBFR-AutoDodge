@@ -9,7 +9,7 @@ using Reloaded.Mod.Interfaces.Internal;
 namespace GBFR.AutoDodge;
 
 /// <summary>
-/// v0.3 experimental auto perfect-dodge.
+/// v0.4 experimental auto perfect-dodge.
 ///
 /// How it works:
 ///  * The game's "player receives a hit" function is hooked. Perfect dodge is resolved inside that
@@ -20,8 +20,9 @@ namespace GBFR.AutoDodge;
 ///    game while the dodge is starting, so the game itself decides whether it is a perfect dodge
 ///    (undodgeable attacks, states where dodging is impossible, etc. follow the game's own rules).
 ///  * Cooldown (2 s) only starts when a perfect dodge actually happened.
-///  * After one intervention, hits are passed to the game unchanged for 1.5 s, so at most one hit
-///    can ever be skipped in that window.
+///  * After pressing dodge, hit checks are held back for a short start-up window (default 0.10 s)
+///    so the attack cannot land before the dodge has begun; after that they go to the game, which
+///    decides perfect dodge itself. No perfect dodge within 0.6 s → failed, no cooldown.
 ///
 /// Everything is also written to autododge_log.txt for analysis.
 /// F9 = write a marker into the log, F10 = toggle auto-dodge on/off.
@@ -70,10 +71,11 @@ public sealed unsafe class Mod : IMod
 
     // ---- config ---------------------------------------------------------------
     private bool _enabled = true;
-    private string _dodgeKeyName = "RButton";
-    private int _dodgeVk = 0x02;
+    private string _dodgeKeyName = "Shift";
+    private int _dodgeVk = 0x10;
     private double _cooldown = 2.0;          // s, starts after a successful perfect dodge
-    private double _passWindow = 1.5;        // s, after an intervention hits go to the game unchanged
+    private double _startup = 0.10;          // s, after pressing dodge: hits are held back until the dodge has started
+    private double _resultTimeout = 0.60;    // s, no perfect dodge by then → failed, may intervene again
     private double _manualDodgeGrace = 0.6;  // s, player pressed dodge themselves → do not intervene
     private double _pressHold = 0.05;        // s, how long the synthetic key is held
 
@@ -90,7 +92,8 @@ public sealed unsafe class Mod : IMod
     private nint _playerStatusComp;      // comp of the last player that received a hit
     private double _invincibleUntil;      // from status 6 / 9 granted to that comp
     private double _cooldownUntil;
-    private double _passUntil;
+    private double _holdUntil;
+    private int _held;
     private double _lastIntervention = -100;
     private bool _awaitingResult;
     private double _lastManualDodge = -100;
@@ -111,7 +114,7 @@ public sealed unsafe class Mod : IMod
         {
             var dir = loader.GetDirectoryForModId(ModId);
             _file = new StreamWriter(Path.Combine(dir, "autododge_log.txt"), append: false, new UTF8Encoding(false)) { AutoFlush = true };
-            Write($"# GBFR AutoDodge v0.3 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            Write($"# GBFR AutoDodge v0.4 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
             LoadConfig(Path.Combine(dir, "autododge.ini"));
 
             if (loader.GetController<Reloaded.Hooks.ReloadedII.Interfaces.IReloadedHooks>() is not { } controller ||
@@ -184,10 +187,15 @@ public sealed unsafe class Mod : IMod
         if (reason == "INTERVENE")
         {
             _lastIntervention = now;
-            _passUntil = now + _passWindow;
+            _holdUntil = now + _startup;
             _awaitingResult = true;
             PressDodge();
-            Write($"AUTO {name} 攔下這次命中並按下閃避{Stack()}");
+            Write($"AUTO {name} 攔下命中並按下閃避");
+            return 0;
+        }
+        if (reason == "hold")
+        {
+            _held++;
             return 0;
         }
 
@@ -195,7 +203,7 @@ public sealed unsafe class Mod : IMod
 
         if (result != 0 || _hitDumps < 3)
         {
-            Write($"HIT  {name} ret=0x{result:X} ({reason}){Stack()}");
+            Write($"HIT  {name} ret=0x{result:X} ({reason})");
             if (result != 0 && _hitDumps < 20)
             {
                 _hitDumps++;
@@ -209,7 +217,8 @@ public sealed unsafe class Mod : IMod
     {
         if (!_enabled) return "off";
         if (now < _invincibleUntil) return "invincible";
-        if (now < _passUntil) return "pass-window";
+        if (_awaitingResult && now < _holdUntil) return "hold";
+        if (_awaitingResult) return "waiting";
         if (now < _cooldownUntil) return "cooldown";
         if (now - _lastManualDodge < _manualDodgeGrace) return "manual-dodge";
         return "INTERVENE";
@@ -226,11 +235,12 @@ public sealed unsafe class Mod : IMod
             if (player && (statusId == StatusInvincible || statusId == StatusIllusion) && duration > 0 && duration < 1000)
             {
                 _invincibleUntil = Math.Max(_invincibleUntil, now + duration);
-                if (_awaitingResult && now - _lastIntervention < _passWindow)
+                if (_awaitingResult)
                 {
                     _awaitingResult = false;
                     _cooldownUntil = now + _cooldown;
-                    Write($"OK   自動閃避成功（{now - _lastIntervention:0.000}s 後觸發精準閃避），冷卻 {_cooldown}s");
+                    Write($"OK   自動閃避成功（{now - _lastIntervention:0.000}s 後精準閃避，期間擋下 {_held} 次判定），冷卻 {_cooldown}s");
+                    _held = 0;
                 }
             }
 
@@ -239,14 +249,9 @@ public sealed unsafe class Mod : IMod
                 StatusNames.TryGetValue(statusId, out var sname);
                 Write($"STAT {(player ? "玩家" : "其他")} id={statusId}{(sname != null ? "(" + sname + ")" : "")} " +
                       $"dur={duration:0.##} owner=0x{owner:X} u6=0x{unk6:X} u7={unk7}" +
-                      (statusId is StatusInvincible or StatusIllusion or StatusBarrier or StatusStun ? Stack() : ""));
+                      "");
             }
 
-            if (_awaitingResult && now - _lastIntervention >= _passWindow)
-            {
-                _awaitingResult = false;
-                Write("FAIL 自動閃避未觸發精準閃避（不進冷卻）");
-            }
         }
         catch { /* ignore */ }
 
@@ -326,6 +331,12 @@ public sealed unsafe class Mod : IMod
         while (true)
         {
             var now = Now;
+            if (_awaitingResult && now - _lastIntervention >= _resultTimeout)
+            {
+                _awaitingResult = false;
+                Write($"FAIL 沒有觸發精準閃避（擋下 {_held} 次判定），不進冷卻");
+                _held = 0;
+            }
             if ((GetAsyncKeyState(_dodgeVk) & 0x8000) != 0 && now - _lastInjection > 0.3)
                 _lastManualDodge = now;
 
@@ -368,11 +379,13 @@ public sealed unsafe class Mod : IMod
             File.WriteAllText(path,
                 "; 自動精準閃避 設定\n" +
                 "; DodgeKey：遊戲裡的閃避鍵。可填 RButton(滑鼠右鍵) LButton MButton XButton1 XButton2 Space Shift LShift Ctrl Alt Tab，或單一英文字母/數字\n" +
-                "DodgeKey=RButton\n" +
+                "DodgeKey=Shift\n" +
                 "; 啟動時是否開啟（遊戲中可按 F10 切換）\n" +
                 "Enabled=true\n" +
                 "; 成功精準閃避後的冷卻秒數\n" +
-                "Cooldown=2\n", new UTF8Encoding(false));
+                "Cooldown=2\n" +
+                "; 按下閃避後先擋住攻擊判定的秒數（等閃避動作開始），之後交給遊戲判定精準閃避\n" +
+                "Startup=0.10\n", new UTF8Encoding(false));
         }
         foreach (var raw in File.ReadAllLines(path))
         {
@@ -388,6 +401,7 @@ public sealed unsafe class Mod : IMod
                     break;
                 case "enabled": _enabled = !v.Equals("false", StringComparison.OrdinalIgnoreCase) && v != "0"; break;
                 case "cooldown": if (double.TryParse(v, out var c) && c >= 0) _cooldown = c; break;
+                case "startup": if (double.TryParse(v, out var st) && st >= 0 && st < 1) _startup = st; break;
             }
         }
     }
