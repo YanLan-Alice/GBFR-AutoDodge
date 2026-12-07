@@ -115,6 +115,41 @@ public sealed unsafe class Mod : IMod
     private bool _perfectDuringCall;
     private bool _loggedRelation;
 
+    private int _traces;
+    private static long s_textStart, s_textEnd;
+
+    [DllImport("kernel32.dll")]
+    private static extern void GetCurrentThreadStackLimits(out nint low, out nint high);
+
+    /// Scans the raw thread stack for return addresses into the game's .text section.
+    private static string StackScan()
+    {
+        byte probe = 0;
+        nint sp = (nint)(&probe);
+        GetCurrentThreadStackLimits(out _, out var high);
+        var sb = new StringBuilder();
+        int found = 0;
+        long end = Math.Min((long)high, (long)sp + 0x20000);
+        for (long a = ((long)sp + 7) & ~7L; a + 8 <= end && found < 40; a += 8)
+        {
+            long ra = *(long*)a;
+            if (ra < s_textStart + 6 || ra >= s_textEnd) continue;
+            byte* r = (byte*)ra;
+            string kind;
+            if (r[-5] == 0xE8)
+                kind = $"->+{ra + *(int*)(r - 4) - s_base:X}";
+            else if (r[-6] == 0xFF && r[-5] == 0x15) kind = "->[rip]";
+            else if (r[-2] == 0xFF && (r[-1] & 0xF8) == 0xD0) kind = "->reg";
+            else if (r[-3] == 0xFF && (r[-2] & 0x38) == 0x10) kind = $"->[r+0x{r[-1]:X}]";
+            else if (r[-6] == 0xFF && (r[-5] & 0x38) == 0x10) kind = $"->[r+0x{*(int*)(r - 4):X}]";
+            else if (r[-2] == 0xFF && (r[-1] & 0x38) == 0x10) kind = "->[r]";
+            else continue;
+            sb.Append($" +{ra - s_base:X}{kind}");
+            found++;
+        }
+        return sb.ToString();
+    }
+
     private StreamWriter? _file;
     private readonly object _fileLock = new();
     private int _lines, _marker;
@@ -132,7 +167,7 @@ public sealed unsafe class Mod : IMod
         {
             var dir = loader.GetDirectoryForModId(ModId);
             _file = new StreamWriter(Path.Combine(dir, "autododge_log.txt"), append: false, new UTF8Encoding(false)) { AutoFlush = true };
-            Write($"# GBFR AutoDodge v0.8 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            Write($"# GBFR AutoDodge v0.9 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
             LoadConfig(Path.Combine(dir, "autododge.ini"));
 
             if (loader.GetController<Reloaded.Hooks.ReloadedII.Interfaces.IReloadedHooks>() is not { } controller ||
@@ -151,6 +186,8 @@ public sealed unsafe class Mod : IMod
                 Log("could not read .text section; mod disabled.");
                 return;
             }
+            s_textStart = (long)text;
+            s_textEnd = (long)text + textSize;
 
             if (!TryLocateAddStatus(text, textSize, StatusUprightPlus, out var as1) ||
                 !TryLocateAddStatus(text, textSize, StatusReversedPlus, out var as2) || as1 != as2)
@@ -197,8 +234,9 @@ public sealed unsafe class Mod : IMod
         try
         {
             nint target = ReadTarget(a1);
-            if (target != 0 && PlayerTypes.ContainsKey(ActorType(target)))
+            if (target != 0 && PlayerTypes.TryGetValue(ActorType(target), out var pname))
             {
+                if (target != _localActor) Write($"# 角色 {pname} actor=0x{target:X}");
                 _localActor = target;
                 _playerStatusComp = target + StatusComponentOffset;
             }
@@ -269,8 +307,13 @@ public sealed unsafe class Mod : IMod
         if (_perfectDuringCall)
         {
             _cooldownUntil = now + _cooldown;
-            PressDodge();
-            Write($"OK   遊戲觸發精準閃避，已按下閃避鍵，冷卻 {_cooldown}s  (hitflags=0x{flags:X})");
+            if (now - _lastManualDodge < _manualDodgeGrace)
+                Write($"OK   遊戲觸發精準閃避（你剛自己按了閃避，不再補按），冷卻 {_cooldown}s  (hitflags=0x{flags:X})");
+            else
+            {
+                PressDodge();
+                Write($"OK   遊戲觸發精準閃避，已按下閃避鍵，冷卻 {_cooldown}s  (hitflags=0x{flags:X})");
+            }
         }
         else
         {
@@ -326,7 +369,6 @@ public sealed unsafe class Mod : IMod
         if (now < _invincibleUntil) return "invincible";
         if (now < _stunUntil) return "stunned";
         if (now < _cooldownUntil) return "cooldown";
-        if (now - _lastManualDodge < _manualDodgeGrace) return "manual-dodge";
         return "INTERVENE";
     }
 
@@ -355,6 +397,11 @@ public sealed unsafe class Mod : IMod
             }
             if (player && statusId == StatusStun && duration > 0 && duration < 1000)
                 _stunUntil = Math.Max(_stunUntil, Now + duration);
+            if (player && _traces < 40 && (statusId == StatusStun || statusId == 2 || statusId == 1016 || statusId == 1017))
+            {
+                _traces++;
+                Write($"TRACE id={statusId} hit={(t_inHit ? 1 : 0)} recv={(t_inReceive ? 1 : 0)} {StackScan()}");
+            }
             if (player)
             {
                 StatusNames.TryGetValue(statusId, out var sname);
