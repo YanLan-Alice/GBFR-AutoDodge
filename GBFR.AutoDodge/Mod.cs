@@ -95,6 +95,8 @@ public sealed unsafe class Mod : IMod
     private int _actorOffset;    // receive-hit 'this' + actorOffset = actor (negative)
     private int _dodgeCompOffset; // receive-hit 'this' + offset = dodge component
     private int _windowSlot;      // vtable slot of IsInPerfectDodgeWindow
+    private int _controlSlot;     // vtable slot (on the receive-hit 'this') that is non-zero for the player-controlled character
+    private readonly Dictionary<nint, nint> _controlSeen = new();
 
     [ThreadStatic] private static nint t_forceComp;
 
@@ -167,7 +169,7 @@ public sealed unsafe class Mod : IMod
         {
             var dir = loader.GetDirectoryForModId(ModId);
             _file = new StreamWriter(Path.Combine(dir, "autododge_log.txt"), append: false, new UTF8Encoding(false)) { AutoFlush = true };
-            Write($"# GBFR AutoDodge v0.9 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            Write($"# GBFR AutoDodge v0.10 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
             LoadConfig(Path.Combine(dir, "autododge.ini"));
 
             if (loader.GetController<Reloaded.Hooks.ReloadedII.Interfaces.IReloadedHooks>() is not { } controller ||
@@ -216,7 +218,7 @@ public sealed unsafe class Mod : IMod
 
             new Thread(KeyLoop) { IsBackground = true, Name = "AutoDodgeKeys" }.Start();
             var info = $"hit=+0x{(long)hitFn - s_base:X} receive=+0x{(long)receiveFn - s_base:X} " +
-                       $"AddStatus=+0x{(long)as1 - s_base:X} comp=+0x{_dodgeCompOffset:X} slot=0x{_windowSlot:X} actor={_actorOffset}";
+                       $"AddStatus=+0x{(long)as1 - s_base:X} comp=+0x{_dodgeCompOffset:X} slot=0x{_windowSlot:X} ctrl=0x{_controlSlot:X} actor={_actorOffset}";
             Log($"ready. {info} dodgeKey={_dodgeKeyName} auto-dodge={(_enabled ? "ON" : "OFF")} (F10 切換, F9 標記)");
             Write($"# {info} dodgeKey={_dodgeKeyName}");
         }
@@ -228,20 +230,9 @@ public sealed unsafe class Mod : IMod
 
     // ---- hooks -------------------------------------------------------------
 
-    // Outer hit function: used to know which actor is the local player.
+    // Outer hit function: only used for logging hits on the controlled character.
     private nint HitImpl(nint a1, nint a2, nint a3, byte a4)
     {
-        try
-        {
-            nint target = ReadTarget(a1);
-            if (target != 0 && PlayerTypes.TryGetValue(ActorType(target), out var pname))
-            {
-                if (target != _localActor) Write($"# 角色 {pname} actor=0x{target:X}");
-                _localActor = target;
-                _playerStatusComp = target + StatusComponentOffset;
-            }
-        }
-        catch { /* ignore */ }
         bool local = false;
         try { local = _localActor != 0 && ReadTarget(a1) == _localActor; } catch { }
         if (!local) return _hitHook!.OriginalFunction(a1, a2, a3, a4);
@@ -262,6 +253,7 @@ public sealed unsafe class Mod : IMod
     private nint ReceiveImpl(nint self, nint hit, nint a3, nint a4)
     {
         nint actor = self + _actorOffset;
+        if (!t_inReceive) UpdateControlled(self, actor);
         if (actor == _localActor && _localActor != 0) t_receiveSeen = true;
         if (!_loggedRelation && _localActor != 0)
         {
@@ -274,6 +266,36 @@ public sealed unsafe class Mod : IMod
         t_inReceive = true;
         try { return ReceiveLocal(self, hit, a3, a4); }
         finally { t_inReceive = false; }
+    }
+
+    // The game asks this (vtable slot 0xB8) before rumbling the controller after a perfect dodge:
+    // non-zero only for the character you control. AI teammates return 0.
+    private void UpdateControlled(nint self, nint actor)
+    {
+        try
+        {
+            nint vtbl = *(nint*)self;
+            if (vtbl == 0 || _controlSlot == 0) return;
+            var fn = (delegate* unmanaged<nint, int>)(*(nint*)(vtbl + _controlSlot));
+            int ctrl = fn(self);
+            if (!_controlSeen.TryGetValue(actor, out var prev) || prev != ctrl)
+            {
+                _controlSeen[actor] = ctrl;
+                PlayerTypes.TryGetValue(ActorType(actor), out var pname);
+                Write($"# 角色 {pname ?? "?"} actor=0x{actor:X} 操控={(ctrl != 0 ? "你" : "AI/隊友")} ({ctrl})");
+            }
+            if (ctrl != 0)
+            {
+                _localActor = actor;
+                _playerStatusComp = actor + StatusComponentOffset;
+            }
+            else if (actor == _localActor)
+            {
+                _localActor = 0;
+                _playerStatusComp = 0;
+            }
+        }
+        catch { /* ignore */ }
     }
 
     private nint ReceiveLocal(nint self, nint hit, nint a3, nint a4)
@@ -652,6 +674,15 @@ public sealed unsafe class Mod : IMod
         var span = new ReadOnlySpan<byte>(text + from, at - from);
         int start = span.LastIndexOf(prologue);
         if (start < 0) return false;
+
+        // C6 83 5B 01 00 00 01 4C 89 F9 E8 <success> 48 8B 07 48 89 F9 FF 90 <ctrlSlot> 85 C0
+        int succ = FindUnique(text, size, new byte?[]
+        {
+            0xC6, 0x83, 0x5B, 0x01, 0x00, 0x00, 0x01, 0x4C, 0x89, 0xF9, 0xE8, null, null, null, null,
+            0x48, 0x8B, 0x07, 0x48, 0x89, 0xF9, 0xFF, 0x90, null, null, null, null, 0x85, 0xC0,
+        });
+        if (succ < 0 || succ < at || succ - at > 0x100) return false;
+        _controlSlot = *(int*)(text + succ + 23);
 
         _actorOffset = actorOff;
         _dodgeCompOffset = compOff;
