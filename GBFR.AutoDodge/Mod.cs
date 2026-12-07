@@ -105,6 +105,10 @@ public sealed unsafe class Mod : IMod
     private nint _localActor;           // target of the player hit function (local player)
     private nint _playerStatusComp;
     private double _invincibleUntil;
+    private double _stunUntil;
+    [ThreadStatic] private static bool t_inHit;
+    [ThreadStatic] private static bool t_inReceive;
+    [ThreadStatic] private static bool t_receiveSeen;
     private double _cooldownUntil;
     private double _lastManualDodge = -100;
     private double _lastInjection = -100;
@@ -128,7 +132,7 @@ public sealed unsafe class Mod : IMod
         {
             var dir = loader.GetDirectoryForModId(ModId);
             _file = new StreamWriter(Path.Combine(dir, "autododge_log.txt"), append: false, new UTF8Encoding(false)) { AutoFlush = true };
-            Write($"# GBFR AutoDodge v0.7 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            Write($"# GBFR AutoDodge v0.8 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
             LoadConfig(Path.Combine(dir, "autododge.ini"));
 
             if (loader.GetController<Reloaded.Hooks.ReloadedII.Interfaces.IReloadedHooks>() is not { } controller ||
@@ -200,25 +204,54 @@ public sealed unsafe class Mod : IMod
             }
         }
         catch { /* ignore */ }
-        return _hitHook!.OriginalFunction(a1, a2, a3, a4);
+        bool local = false;
+        try { local = _localActor != 0 && ReadTarget(a1) == _localActor; } catch { }
+        if (!local) return _hitHook!.OriginalFunction(a1, a2, a3, a4);
+        bool outer = !t_inHit;
+        if (outer) { t_inHit = true; t_receiveSeen = false; }
+        try { return _hitHook!.OriginalFunction(a1, a2, a3, a4); }
+        finally
+        {
+            if (outer)
+            {
+                t_inHit = false;
+                if (!t_receiveSeen) Write($"HIT  這次命中沒有經過受擊判定函數（mod 無法介入）  ({Decide(Now)})");
+            }
+        }
     }
 
     // Player receive-hit handler: decides auto perfect dodge.
     private nint ReceiveImpl(nint self, nint hit, nint a3, nint a4)
     {
         nint actor = self + _actorOffset;
+        if (actor == _localActor && _localActor != 0) t_receiveSeen = true;
         if (!_loggedRelation && _localActor != 0)
         {
             _loggedRelation = true;
             Write($"# first receive-hit: actor=0x{actor:X} local=0x{_localActor:X} match={actor == _localActor}");
         }
-        if (actor != _localActor || _localActor == 0)
+        if (actor != _localActor || _localActor == 0 || t_inReceive)
             return _receiveHook!.OriginalFunction(self, hit, a3, a4);
 
+        t_inReceive = true;
+        try { return ReceiveLocal(self, hit, a3, a4); }
+        finally { t_inReceive = false; }
+    }
+
+    private nint ReceiveLocal(nint self, nint hit, nint a3, nint a4)
+    {
         var now = Now;
         string reason = Decide(now);
         if (reason != "INTERVENE")
+        {
+            if (reason != "invincible")
+            {
+                ulong f = 0;
+                try { f = *(ulong*)(hit + 0xE8); } catch { }
+                Write($"PASS 不介入：{ReasonText(reason)}  (hitflags=0x{f:X})");
+            }
             return _receiveHook!.OriginalFunction(self, hit, a3, a4);
+        }
 
         nint comp = self + _dodgeCompOffset;
         if (!EnsureWindowHook(comp))
@@ -249,7 +282,10 @@ public sealed unsafe class Mod : IMod
     private nint WindowImpl(nint dodgeComponent)
     {
         if (dodgeComponent != 0 && dodgeComponent == t_forceComp)
+        {
+            t_forceComp = 0;   // only one forced perfect dodge per intervention
             return 1;
+        }
         return _windowHook!.OriginalFunction(dodgeComponent);
     }
 
@@ -288,10 +324,21 @@ public sealed unsafe class Mod : IMod
     {
         if (!_enabled) return "off";
         if (now < _invincibleUntil) return "invincible";
+        if (now < _stunUntil) return "stunned";
         if (now < _cooldownUntil) return "cooldown";
         if (now - _lastManualDodge < _manualDodgeGrace) return "manual-dodge";
         return "INTERVENE";
     }
+
+    private static string ReasonText(string r) => r switch
+    {
+        "off" => "自動閃避已關閉",
+        "stunned" => "昏厥中",
+        "cooldown" => "冷卻中",
+        "manual-dodge" => "你剛按了閃避鍵",
+        "invincible" => "無敵中",
+        _ => r,
+    };
 
     private nint AddStatusImpl(
         nint comp, nint outHandle, int statusId, nint owner, float duration, int unk6, int unk7,
@@ -302,9 +349,12 @@ public sealed unsafe class Mod : IMod
             bool player = comp != 0 && comp == _playerStatusComp;
             if (player && (statusId == StatusInvincible || statusId == StatusIllusion) && duration > 0 && duration < 1000)
             {
-                _invincibleUntil = Math.Max(_invincibleUntil, Now + duration);
-                if (t_forceComp != 0) _perfectDuringCall = true;
+                var t = Now;
+                if (t >= _invincibleUntil) _invincibleUntil = t + duration;   // the game does not refresh a running one
+                if (t_inReceive) _perfectDuringCall = true;
             }
+            if (player && statusId == StatusStun && duration > 0 && duration < 1000)
+                _stunUntil = Math.Max(_stunUntil, Now + duration);
             if (player)
             {
                 StatusNames.TryGetValue(statusId, out var sname);
