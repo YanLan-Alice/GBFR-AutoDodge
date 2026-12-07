@@ -2,7 +2,7 @@
   "ModId": "gbfr.autododge",
   "ModName": "自動精準閃避（v0.6 測試版）",
   "ModAuthor": "雁南 & Claude",
-  "ModVersion": "0.6.0",
+  "ModVersion": "0.7.0",
   "ModDescription": "沒有無敵時受到攻擊：攔下這次命中、按下閃避，並給予精準閃避的效果（無敵、屏障等）。精準閃避效果是從你本場第一次真正的精準閃避「學」來的，學到之前用舊方式（等遊戲判定）。成功後冷卻 2 秒。閃避鍵在 autododge.ini 設定。F10 開關，F9 標記。資料記錄在 autododge_log.txt。",
   "ModDll": "GBFR.AutoDodge.dll",
   "ModIcon": "",
