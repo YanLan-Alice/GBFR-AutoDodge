@@ -1,9 +1,9 @@
 {
   "ModId": "gbfr.autododge",
-  "ModName": "自動精準閃避（v0.1 偵測版）",
+  "ModName": "自動精準閃避（v0.3 測試版）",
   "ModAuthor": "雁南 & Claude",
-  "ModVersion": "0.1.0",
-  "ModDescription": "v0.1 偵測版：不改變遊戲行為，只記錄玩家角色受到傷害、獲得狀態的資料到 autododge_log.txt，用來分析並製作自動精準閃避功能。按 F9 可在記錄裡插入編號標記。",
+  "ModVersion": "0.3.0",
+  "ModDescription": "沒有無敵狀態時受到攻擊，自動按下閃避鍵，由遊戲本身判定精準閃避；成功才進入 2 秒冷卻。閃避鍵與冷卻在 autododge.ini 設定（首次啟動自動產生）。F10 開關自動閃避，F9 在記錄裡插入標記。同時把資料記錄到 autododge_log.txt。建議單人或與朋友組隊時使用。",
   "ModDll": "GBFR.AutoDodge.dll",
   "ModIcon": "",
   "ModR2RManagedDll32": "",

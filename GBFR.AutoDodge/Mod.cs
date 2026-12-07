@@ -9,23 +9,40 @@ using Reloaded.Mod.Interfaces.Internal;
 namespace GBFR.AutoDodge;
 
 /// <summary>
-/// v0.1 diagnostic build. Changes nothing in the game.
-/// Logs every damage event whose target is a player character and every status
-/// the game grants, so the real auto-dodge can be built on verified data.
-/// Press F9 in game to write a numbered marker into the log.
+/// v0.3 experimental auto perfect-dodge.
+///
+/// How it works:
+///  * The game's "player receives a hit" function is hooked. Perfect dodge is resolved inside that
+///    function (the game grants 無敵 (status 6, 5 s) while processing the hit).
+///  * When a hit arrives on the player and the player is NOT invincible, NOT already dodging
+///    (dodge key not pressed recently) and the mod is not cooling down, that first hit is skipped
+///    and a real dodge key press is sent to the game. The attack's next hit checks then reach the
+///    game while the dodge is starting, so the game itself decides whether it is a perfect dodge
+///    (undodgeable attacks, states where dodging is impossible, etc. follow the game's own rules).
+///  * Cooldown (2 s) only starts when a perfect dodge actually happened.
+///  * After one intervention, hits are passed to the game unchanged for 1.5 s, so at most one hit
+///    can ever be skipped in that window.
+///
+/// Everything is also written to autododge_log.txt for analysis.
+/// F9 = write a marker into the log, F10 = toggle auto-dodge on/off.
 /// </summary>
 public sealed unsafe class Mod : IMod
 {
     private const string Tag = "[AutoDodge]";
     private const string ModId = "gbfr.autododge";
-    private const int MaxLines = 30000;
+    private const int MaxLines = 60000;
 
-    // Fraux ◆◆◆ status ids, used only to locate the game's AddStatus function.
-    private const int StatusUprightPlus = 121;
+    private const int StatusInvincible = 6;   // 無敵 (granted for 5 s by a perfect dodge)
+    private const int StatusIllusion = 9;     // illusion
+    private const int StatusBarrier = 41;
+    private const int StatusStun = 1003;
+    private const int StatusComponentOffset = 0xAE0;
+
+    private const int StatusUprightPlus = 121;   // only used to locate AddStatus
     private const int StatusReversedPlus = 122;
 
     [Function(CallingConventions.Microsoft)]
-    public delegate nint ProcessDamageFn(nint a1, nint a2, nint a3, byte a4);
+    public delegate nint ProcessHitFn(nint a1, nint a2, nint a3, byte a4);
 
     [Function(CallingConventions.Microsoft)]
     public delegate nint AddStatusFn(
@@ -47,21 +64,42 @@ public sealed unsafe class Mod : IMod
 
     private static readonly Dictionary<int, string> StatusNames = new()
     {
-        {4, "減傷"}, {6, "無敵"}, {8, "霸體"}, {9, "幻影"}, {10, "protect"}, {11, "protected"},
-        {41, "屏障"}, {134, "stundown"}, {1003, "昏厥(stun)"}, {1019, "恐懼"},
+        {4, "減傷"}, {6, "無敵"}, {8, "霸體"}, {9, "幻影?"}, {10, "protect"}, {11, "protected"},
+        {41, "屏障"}, {134, "stundown"}, {1003, "昏厥"}, {1019, "恐懼"},
     };
 
+    // ---- config ---------------------------------------------------------------
+    private bool _enabled = true;
+    private string _dodgeKeyName = "RButton";
+    private int _dodgeVk = 0x02;
+    private double _cooldown = 2.0;          // s, starts after a successful perfect dodge
+    private double _passWindow = 1.5;        // s, after an intervention hits go to the game unchanged
+    private double _manualDodgeGrace = 0.6;  // s, player pressed dodge themselves → do not intervene
+    private double _pressHold = 0.05;        // s, how long the synthetic key is held
+
+    // ---- state ----------------------------------------------------------------
     private ILogger? _logger;
-    private IHook<ProcessDamageFn>? _damageHook;
+    private IHook<ProcessHitFn>? _hitHook;
     private IHook<AddStatusFn>? _addStatusHook;
-    private ProcessDamageFn? _damageImpl;
+    private ProcessHitFn? _hitImpl;
     private AddStatusFn? _addStatusImpl;
+
+    private readonly Stopwatch _clock = Stopwatch.StartNew();
+    private double Now => _clock.Elapsed.TotalSeconds;
+
+    private nint _playerStatusComp;      // comp of the last player that received a hit
+    private double _invincibleUntil;      // from status 6 / 9 granted to that comp
+    private double _cooldownUntil;
+    private double _passUntil;
+    private double _lastIntervention = -100;
+    private bool _awaitingResult;
+    private double _lastManualDodge = -100;
+    private double _lastInjection = -100;
 
     private StreamWriter? _file;
     private readonly object _fileLock = new();
-    private int _lines;
-    private int _marker;
-    private readonly Stopwatch _clock = Stopwatch.StartNew();
+    private int _lines, _marker, _hitDumps;
+    private static long s_base, s_end;
 
     public void Start(IModLoaderV1 loaderApi) => Init((IModLoader)loaderApi);
     public void StartEx(IModLoaderV1 loaderApi, IModConfigV1 _) => Init((IModLoader)loaderApi);
@@ -72,9 +110,9 @@ public sealed unsafe class Mod : IMod
         try
         {
             var dir = loader.GetDirectoryForModId(ModId);
-            var path = Path.Combine(dir, "autododge_log.txt");
-            _file = new StreamWriter(path, append: false, new UTF8Encoding(false)) { AutoFlush = true };
-            Write($"# GBFR AutoDodge v0.1 偵測版 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            _file = new StreamWriter(Path.Combine(dir, "autododge_log.txt"), append: false, new UTF8Encoding(false)) { AutoFlush = true };
+            Write($"# GBFR AutoDodge v0.3 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            LoadConfig(Path.Combine(dir, "autododge.ini"));
 
             if (loader.GetController<Reloaded.Hooks.ReloadedII.Interfaces.IReloadedHooks>() is not { } controller ||
                 !controller.TryGetTarget(out var hooks))
@@ -85,39 +123,36 @@ public sealed unsafe class Mod : IMod
 
             var module = Process.GetCurrentProcess().MainModule!;
             var baseAddr = (byte*)module.BaseAddress;
+            s_base = (long)baseAddr;
+            s_end = s_base + module.ModuleMemorySize;
             if (!TryGetTextSection(baseAddr, out var text, out var textSize))
             {
                 Log("could not read .text section; mod disabled.");
                 return;
             }
 
-            // ProcessDamageEvent: E8 <rel32> 66 83 BC 24 ?? ?? ?? ?? ??
-            if (TryFindCallTarget(text, textSize,
-                    new byte?[] { 0xE8, null, null, null, null, 0x66, 0x83, 0xBC, 0x24 }, out var damageFn))
+            if (!TryLocateAddStatus(text, textSize, StatusUprightPlus, out var as1) ||
+                !TryLocateAddStatus(text, textSize, StatusReversedPlus, out var as2) || as1 != as2)
             {
-                _damageImpl = DamageImpl;
-                _damageHook = hooks.CreateHook(_damageImpl, (long)damageFn).Activate();
-                Log($"damage hook @+0x{(long)damageFn - (long)baseAddr:X}");
+                Log("AddStatus not found (game updated?). Mod disabled, nothing was hooked.");
+                return;
             }
-            else
+            if (!TryFindCallTarget(text, textSize,
+                    new byte?[] { 0xE8, null, null, null, null, 0x66, 0x83, 0xBC, 0x24 }, out var hitFn))
             {
-                Log("damage function not found (game updated?)");
-            }
-
-            if (TryLocateAddStatus(text, textSize, StatusUprightPlus, out var a1) &&
-                TryLocateAddStatus(text, textSize, StatusReversedPlus, out var a2) && a1 == a2)
-            {
-                _addStatusImpl = AddStatusImpl;
-                _addStatusHook = hooks.CreateHook(_addStatusImpl, (long)a1).Activate();
-                Log($"status hook @+0x{(long)a1 - (long)baseAddr:X}");
-            }
-            else
-            {
-                Log("AddStatus not found (game updated?)");
+                Log("hit function not found (game updated?). Mod disabled, nothing was hooked.");
+                return;
             }
 
-            new Thread(MarkerLoop) { IsBackground = true, Name = "AutoDodgeMarker" }.Start();
-            Log("ready. 偵測版只記錄資料，不改變遊戲行為。遊戲中按 F9 可插入標記。");
+            _addStatusImpl = AddStatusImpl;
+            _addStatusHook = hooks.CreateHook(_addStatusImpl, (long)as1).Activate();
+            _hitImpl = HitImpl;
+            _hitHook = hooks.CreateHook(_hitImpl, (long)hitFn).Activate();
+
+            new Thread(KeyLoop) { IsBackground = true, Name = "AutoDodgeKeys" }.Start();
+            Log($"ready. hit=+0x{(long)hitFn - s_base:X} AddStatus=+0x{(long)as1 - s_base:X} " +
+                $"dodgeKey={_dodgeKeyName} auto-dodge={(_enabled ? "ON" : "OFF")}  (F10 切換, F9 標記)");
+            Write($"# hit=+0x{(long)hitFn - s_base:X} AddStatus=+0x{(long)as1 - s_base:X} dodgeKey={_dodgeKeyName}");
         }
         catch (Exception ex)
         {
@@ -127,55 +162,57 @@ public sealed unsafe class Mod : IMod
 
     // ---- hooks -------------------------------------------------------------
 
-    private nint DamageImpl(nint a1, nint a2, nint a3, byte a4)
+    private nint HitImpl(nint a1, nint a2, nint a3, byte a4)
     {
         nint target = 0;
-        uint targetType = 0;
-        int dmgBefore = 0;
-        ulong flags = 0;
+        string? name = null;
         try
         {
             target = ReadTarget(a1);
-            if (target != 0)
-                targetType = ActorType(target);
-            if (a2 != 0)
-            {
-                dmgBefore = *(int*)(a2 + 0xD0);
-                flags = *(ulong*)(a2 + 0xD8);
-            }
+            if (target != 0 && PlayerTypes.TryGetValue(ActorType(target), out var n))
+                name = n;
         }
         catch { /* ignore */ }
 
-        var result = _damageHook!.OriginalFunction(a1, a2, a3, a4);
+        if (name == null)
+            return _hitHook!.OriginalFunction(a1, a2, a3, a4);
 
-        try
+        var now = Now;
+        _playerStatusComp = target + StatusComponentOffset;
+
+        string reason = Decide(now);
+        if (reason == "INTERVENE")
         {
-            if (targetType != 0 && PlayerTypes.TryGetValue(targetType, out var name))
+            _lastIntervention = now;
+            _passUntil = now + _passWindow;
+            _awaitingResult = true;
+            PressDodge();
+            Write($"AUTO {name} 攔下這次命中並按下閃避{Stack()}");
+            return 0;
+        }
+
+        var result = _hitHook!.OriginalFunction(a1, a2, a3, a4);
+
+        if (result != 0 || _hitDumps < 3)
+        {
+            Write($"HIT  {name} ret=0x{result:X} ({reason}){Stack()}");
+            if (result != 0 && _hitDumps < 20)
             {
-                int dmgAfter = *(int*)(a2 + 0xD0);
-                int action = *(int*)(a2 + 0x154);
-                float stun = *(float*)(a2 + 0xE8);
-                uint idx = *(uint*)(target + 0x170);
-
-                string src = "?";
-                nint srcEntity = *(nint*)(a2 + 0x18);
-                if (srcEntity != 0)
-                {
-                    nint srcInst = *(nint*)(srcEntity + 0x70);
-                    if (srcInst != 0)
-                    {
-                        uint t = ActorType(srcInst);
-                        src = PlayerTypes.TryGetValue(t, out var pn) ? pn : $"0x{t:X8}";
-                    }
-                }
-
-                Write($"HIT  target={name}#{idx} inst=0x{target:X} dmg={dmgBefore}->{dmgAfter} " +
-                      $"flags=0x{flags:X16} action=0x{action:X} stun={stun:0.##} src={src} a4={a4} ret=0x{result:X}");
+                _hitDumps++;
+                Write($"     a2=0x{a2:X} [{Dump(a2, 0x100)}]");
             }
         }
-        catch { /* ignore */ }
-
         return result;
+    }
+
+    private string Decide(double now)
+    {
+        if (!_enabled) return "off";
+        if (now < _invincibleUntil) return "invincible";
+        if (now < _passUntil) return "pass-window";
+        if (now < _cooldownUntil) return "cooldown";
+        if (now - _lastManualDodge < _manualDodgeGrace) return "manual-dodge";
+        return "INTERVENE";
     }
 
     private nint AddStatusImpl(
@@ -184,16 +221,175 @@ public sealed unsafe class Mod : IMod
     {
         try
         {
-            StatusNames.TryGetValue(statusId, out var sname);
-            Write($"STAT id={statusId}{(sname != null ? "(" + sname + ")" : "")} dur={duration:0.##} " +
-                  $"comp=0x{comp:X} owner=0x{owner:X} u6=0x{unk6:X} u7={unk7} " +
-                  $"f={f10},{f11},{f12},{f13},{f14},{f15}");
+            bool player = comp != 0 && comp == _playerStatusComp;
+            var now = Now;
+            if (player && (statusId == StatusInvincible || statusId == StatusIllusion) && duration > 0 && duration < 1000)
+            {
+                _invincibleUntil = Math.Max(_invincibleUntil, now + duration);
+                if (_awaitingResult && now - _lastIntervention < _passWindow)
+                {
+                    _awaitingResult = false;
+                    _cooldownUntil = now + _cooldown;
+                    Write($"OK   自動閃避成功（{now - _lastIntervention:0.000}s 後觸發精準閃避），冷卻 {_cooldown}s");
+                }
+            }
+
+            if (player || statusId is StatusInvincible or StatusIllusion or StatusBarrier or StatusStun)
+            {
+                StatusNames.TryGetValue(statusId, out var sname);
+                Write($"STAT {(player ? "玩家" : "其他")} id={statusId}{(sname != null ? "(" + sname + ")" : "")} " +
+                      $"dur={duration:0.##} owner=0x{owner:X} u6=0x{unk6:X} u7={unk7}" +
+                      (statusId is StatusInvincible or StatusIllusion or StatusBarrier or StatusStun ? Stack() : ""));
+            }
+
+            if (_awaitingResult && now - _lastIntervention >= _passWindow)
+            {
+                _awaitingResult = false;
+                Write("FAIL 自動閃避未觸發精準閃避（不進冷卻）");
+            }
         }
         catch { /* ignore */ }
 
         return _addStatusHook!.OriginalFunction(
             comp, outHandle, statusId, owner, duration, unk6, unk7, paramBegin, paramEnd,
             f10, f11, f12, f13, f14, f15);
+    }
+
+    // ---- input -----------------------------------------------------------------
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct INPUT { public uint type; public InputUnion u; }
+
+    [StructLayout(LayoutKind.Explicit)]
+    private struct InputUnion
+    {
+        [FieldOffset(0)] public MOUSEINPUT mi;
+        [FieldOffset(0)] public KEYBDINPUT ki;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MOUSEINPUT { public int dx, dy; public uint mouseData, dwFlags, time; public nint dwExtraInfo; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct KEYBDINPUT { public ushort wVk, wScan; public uint dwFlags, time; public nint dwExtraInfo; }
+
+    [DllImport("user32.dll")] private static extern uint SendInput(uint n, INPUT* inputs, int size);
+    [DllImport("user32.dll")] private static extern uint MapVirtualKeyW(uint code, uint mapType);
+    [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vKey);
+
+    private void PressDodge()
+    {
+        _lastInjection = Now;
+        int vk = _dodgeVk;
+        double hold = _pressHold;
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            try
+            {
+                SendKey(vk, true);
+                Thread.Sleep((int)(hold * 1000));
+                SendKey(vk, false);
+            }
+            catch { /* ignore */ }
+        });
+    }
+
+    private static void SendKey(int vk, bool down)
+    {
+        INPUT input = default;
+        if (vk is 0x01 or 0x02 or 0x04 or 0x05 or 0x06)
+        {
+            input.type = 0; // mouse
+            uint flags = vk switch
+            {
+                0x01 => down ? 0x0002u : 0x0004u,
+                0x02 => down ? 0x0008u : 0x0010u,
+                0x04 => down ? 0x0020u : 0x0040u,
+                _ => down ? 0x0080u : 0x0100u,
+            };
+            input.u.mi.dwFlags = flags;
+            if (vk is 0x05 or 0x06) input.u.mi.mouseData = vk == 0x05 ? 1u : 2u;
+        }
+        else
+        {
+            input.type = 1; // keyboard, scan code so DirectInput / raw input games see it
+            input.u.ki.wScan = (ushort)MapVirtualKeyW((uint)vk, 0);
+            input.u.ki.dwFlags = 0x0008 | (down ? 0u : 0x0002u);
+        }
+        SendInput(1, &input, sizeof(INPUT));
+    }
+
+    private void KeyLoop()
+    {
+        const int VK_F9 = 0x78, VK_F10 = 0x79;
+        bool f9 = false, f10 = false;
+        while (true)
+        {
+            var now = Now;
+            if ((GetAsyncKeyState(_dodgeVk) & 0x8000) != 0 && now - _lastInjection > 0.3)
+                _lastManualDodge = now;
+
+            bool n9 = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
+            if (n9 && !f9)
+            {
+                _marker++;
+                _hitDumps = 0;
+                Write($"======== 標記 {_marker} ========");
+                Log($"標記 {_marker}");
+            }
+            f9 = n9;
+
+            bool n10 = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
+            if (n10 && !f10)
+            {
+                _enabled = !_enabled;
+                Write($"======== 自動閃避 {(_enabled ? "開啟" : "關閉")} ========");
+                Log($"自動閃避 {(_enabled ? "開啟" : "關閉")}");
+            }
+            f10 = n10;
+
+            Thread.Sleep(15);
+        }
+    }
+
+    // ---- config ------------------------------------------------------------------
+
+    private static readonly Dictionary<string, int> KeyNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        {"LButton", 0x01}, {"RButton", 0x02}, {"MButton", 0x04}, {"XButton1", 0x05}, {"XButton2", 0x06},
+        {"Space", 0x20}, {"Shift", 0x10}, {"LShift", 0xA0}, {"RShift", 0xA1}, {"Ctrl", 0x11}, {"LCtrl", 0xA2},
+        {"Alt", 0x12}, {"Tab", 0x09}, {"CapsLock", 0x14},
+    };
+
+    private void LoadConfig(string path)
+    {
+        if (!File.Exists(path))
+        {
+            File.WriteAllText(path,
+                "; 自動精準閃避 設定\n" +
+                "; DodgeKey：遊戲裡的閃避鍵。可填 RButton(滑鼠右鍵) LButton MButton XButton1 XButton2 Space Shift LShift Ctrl Alt Tab，或單一英文字母/數字\n" +
+                "DodgeKey=RButton\n" +
+                "; 啟動時是否開啟（遊戲中可按 F10 切換）\n" +
+                "Enabled=true\n" +
+                "; 成功精準閃避後的冷卻秒數\n" +
+                "Cooldown=2\n", new UTF8Encoding(false));
+        }
+        foreach (var raw in File.ReadAllLines(path))
+        {
+            var line = raw.Trim();
+            if (line.Length == 0 || line.StartsWith(";") || !line.Contains('=')) continue;
+            var k = line[..line.IndexOf('=')].Trim();
+            var v = line[(line.IndexOf('=') + 1)..].Trim();
+            switch (k.ToLowerInvariant())
+            {
+                case "dodgekey":
+                    if (KeyNames.TryGetValue(v, out var vk)) { _dodgeVk = vk; _dodgeKeyName = v; }
+                    else if (v.Length == 1 && char.IsLetterOrDigit(v[0])) { _dodgeVk = char.ToUpperInvariant(v[0]); _dodgeKeyName = v.ToUpperInvariant(); }
+                    break;
+                case "enabled": _enabled = !v.Equals("false", StringComparison.OrdinalIgnoreCase) && v != "0"; break;
+                case "cooldown": if (double.TryParse(v, out var c) && c >= 0) _cooldown = c; break;
+            }
+        }
     }
 
     // ---- helpers -------------------------------------------------------------
@@ -216,25 +412,34 @@ public sealed unsafe class Mod : IMod
         return type;
     }
 
-    [DllImport("user32.dll")]
-    private static extern short GetAsyncKeyState(int vKey);
+    [DllImport("kernel32.dll")]
+    private static extern ushort RtlCaptureStackBackTrace(uint framesToSkip, uint framesToCapture, nint* backTrace, uint* hash);
 
-    private void MarkerLoop()
+    private static string Stack()
     {
-        const int VK_F9 = 0x78;
-        bool down = false;
-        while (true)
+        nint* frames = stackalloc nint[48];
+        int n = RtlCaptureStackBackTrace(0, 48, frames, null);
+        var sb = new StringBuilder();
+        int shown = 0;
+        for (int i = 0; i < n && shown < 10; i++)
         {
-            bool now = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
-            if (now && !down)
+            long a = frames[i];
+            if (a >= s_base && a < s_end)
             {
-                _marker++;
-                Write($"======== 標記 {_marker} ========");
-                Log($"標記 {_marker}");
+                sb.Append(shown == 0 ? " stack=" : ",").Append($"+{a - s_base:X}");
+                shown++;
             }
-            down = now;
-            Thread.Sleep(30);
         }
+        return sb.ToString();
+    }
+
+    private static string Dump(nint p, int len)
+    {
+        if (p == 0) return "null";
+        var sb = new StringBuilder();
+        for (int i = 0; i < len; i += 8)
+            sb.Append($"{*(ulong*)(p + i):X16} ");
+        return sb.ToString();
     }
 
     private void Write(string line)
@@ -243,7 +448,7 @@ public sealed unsafe class Mod : IMod
         {
             if (_file == null || _lines >= MaxLines) return;
             _lines++;
-            _file.WriteLine($"{_clock.Elapsed.TotalSeconds,9:0.000} {line}");
+            _file.WriteLine($"{Now,9:0.000} {line}");
             if (_lines == MaxLines) _file.WriteLine("# log limit reached");
         }
     }
@@ -271,7 +476,6 @@ public sealed unsafe class Mod : IMod
         return false;
     }
 
-    /// Finds exactly one match of the pattern (which must start with E8 rel32) and returns the call target.
     private static bool TryFindCallTarget(byte* text, int size, byte?[] pattern, out nint target)
     {
         target = 0;
