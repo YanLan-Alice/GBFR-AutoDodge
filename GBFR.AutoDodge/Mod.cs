@@ -49,6 +49,15 @@ public sealed unsafe class Mod : IMod
     public delegate nint WindowCheckFn(nint dodgeComponent);
 
     [Function(CallingConventions.Microsoft)]
+    public delegate nint GuardFn(nint actor, nint hit);
+
+    [Function(CallingConventions.Microsoft)]
+    public delegate nint PerfectGuardCheckFn(nint guardComponent, nint hit);
+
+    [Function(CallingConventions.Microsoft)]
+    public delegate nint GuardGateFn(nint obj);
+
+    [Function(CallingConventions.Microsoft)]
     public delegate nint AddStatusFn(
         nint statusComponent, nint outHandle, int statusId, nint owner,
         float duration, int unk6, int unk7, nint paramBegin, nint paramEnd,
@@ -92,6 +101,20 @@ public sealed unsafe class Mod : IMod
     private IHook<ProcessHitFn>? _hitHook;
     private IHook<ReceiveHitFn>? _receiveHook;
     private IHook<WindowCheckFn>? _windowHook;
+    private IHook<GuardFn>? _guardHook;
+    private IHook<PerfectGuardCheckFn>? _pgCheckHook;
+    private IHook<GuardGateFn>? _gateHook;
+    private GuardFn? _guardImpl;
+    private PerfectGuardCheckFn? _pgCheckImpl;
+    private GuardGateFn? _gateImpl;
+    private nint _pgSuccessFn;          // called by the game when a perfect guard is accepted
+    private nint _hookedGateFn;
+    private int _gateOff1, _gateOff2;   // guard handler: [[actor+off1]+off2]+0x150 -> "guard state" object
+    private int _guardCompOff;          // actor + off = guard component passed to the perfect-guard check
+    [ThreadStatic] private static nint t_guardActor;     // actor for which a perfect guard is being forced
+    [ThreadStatic] private static nint t_gateObj;
+    [ThreadStatic] private static bool t_guardReached, t_guardForced;
+    [ThreadStatic] private static int t_gateOrig, t_checkOrig;
     private IHook<AddStatusFn>? _addStatusHook;
     private ProcessHitFn? _hitImpl;
     private ReceiveHitFn? _receiveImpl;
@@ -177,7 +200,7 @@ public sealed unsafe class Mod : IMod
         {
             var dir = loader.GetDirectoryForModId(ModId);
             _file = new StreamWriter(Path.Combine(dir, "autododge_log.txt"), append: false, new UTF8Encoding(false)) { AutoFlush = true };
-            Write($"# GBFR AutoDodge v0.11 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            Write($"# GBFR AutoDodge v0.12 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
             LoadConfig(Path.Combine(dir, "autododge.ini"));
 
             if (loader.GetController<Reloaded.Hooks.ReloadedII.Interfaces.IReloadedHooks>() is not { } controller ||
@@ -223,6 +246,15 @@ public sealed unsafe class Mod : IMod
             _hitHook = hooks.CreateHook(_hitImpl, (long)hitFn).Activate();
             _receiveImpl = ReceiveImpl;
             _receiveHook = hooks.CreateHook(_receiveImpl, (long)receiveFn).Activate();
+            if (TryLocateGuard(text, textSize, out var guardFn, out var pgCheck))
+            {
+                _guardImpl = GuardImpl;
+                _guardHook = hooks.CreateHook(_guardImpl, (long)guardFn).Activate();
+                _pgCheckImpl = PerfectGuardCheckImpl;
+                _pgCheckHook = hooks.CreateHook(_pgCheckImpl, (long)pgCheck).Activate();
+                Write($"# guard=+0x{(long)guardFn - s_base:X} pgcheck=+0x{(long)pgCheck - s_base:X} pgok=+0x{(long)_pgSuccessFn - s_base:X} gate=[[a+0x{_gateOff1:X}]+0x{_gateOff2:X}]+0x150 comp=+0x{_guardCompOff:X}");
+            }
+            else Write("# 找不到格擋函數，自動格擋無法使用");
 
             new Thread(KeyLoop) { IsBackground = true, Name = "AutoDodgeKeys" }.Start();
             var info = $"hit=+0x{(long)hitFn - s_base:X} receive=+0x{(long)receiveFn - s_base:X} " +
@@ -310,6 +342,8 @@ public sealed unsafe class Mod : IMod
     private nint ReceiveLocal(nint self, nint hit, nint a3, nint a4)
     {
         var now = Now;
+        if (Mode == AutoMode.Guard && _guardHook != null)
+            return ReceiveGuard(self, hit, a3, a4, now);
         string reason = Decide(now);
         if (reason != "INTERVENE" && now - _lastManualGuard < 1.0)
         {
@@ -359,6 +393,127 @@ public sealed unsafe class Mod : IMod
             Write($"SKIP 遊戲不接受這次精準閃避（不可閃避的攻擊或目前狀態不能閃），照常受擊  (hitflags=0x{flags:X} ret=0x{result:X})");
         }
         return result;
+    }
+
+    // ---- auto perfect guard ----------------------------------------------------
+
+    private string DecideGuard(double now)
+    {
+        if (now < _invincibleUntil) return "invincible";
+        if (now < _stunUntil) return "stunned";
+        if (now < _guardCooldownUntil) return "cooldown";
+        return "INTERVENE";
+    }
+
+    private double _guardCooldown = 0;     // perfect guard gives no invincibility, so no cooldown by default
+    private double _guardCooldownUntil;
+    private double _lastGuardPress = -100;
+
+    private nint ReceiveGuard(nint self, nint hit, nint a3, nint a4, double now)
+    {
+        string reason = DecideGuard(now);
+        ulong flags = 0;
+        try { flags = *(ulong*)(hit + 0xE8); } catch { }
+        if (reason != "INTERVENE")
+        {
+            if (reason != "invincible") Write($"GPASS 不介入：{ReasonText(reason)}  (hitflags=0x{flags:X})");
+            return _receiveHook!.OriginalFunction(self, hit, a3, a4);
+        }
+
+        t_guardActor = self + _actorOffset;
+        t_guardReached = false; t_guardForced = false; t_gateOrig = -1; t_checkOrig = -1;
+        nint result;
+        try { result = _receiveHook!.OriginalFunction(self, hit, a3, a4); }
+        finally { t_guardActor = 0; t_gateObj = 0; }
+
+        byte ea = 0;
+        try { ea = *(byte*)(hit + 0xEA); } catch { }
+        if (t_guardForced)
+        {
+            _guardCooldownUntil = now + _guardCooldown;
+            bool already = t_checkOrig == 1;
+            // multi-hit attacks: every hit is guarded, but the key is pressed at most once per 0.3 s
+            bool press = !already && now - _lastGuardPress > 0.3;
+            if (press) { PressKey(_guardVk); _lastGuardPress = now; }
+            Write($"GOK  遊戲觸發精準格擋{(already ? "（你自己就擋到了）" : press ? "，已按下格擋鍵" : "（連段，剛按過格擋鍵）")}  (hitflags=0x{flags:X} gate={t_gateOrig} ret=0x{result:X})");
+        }
+        else if (!t_guardReached)
+            Write($"GMISS 這次攻擊沒有進入格擋判定，照常受擊  (hitflags=0x{flags:X} ea=0x{ea:X} ret=0x{result:X})");
+        else
+            Write($"GSKIP 遊戲不接受這次精準格擋（不可格擋的攻擊或目前狀態不能擋），照常受擊  (hitflags=0x{flags:X} ea=0x{ea:X} gate={t_gateOrig} check={t_checkOrig} ret=0x{result:X})");
+        return result;
+    }
+
+    private nint GuardImpl(nint actor, nint hit)
+    {
+        if (actor == 0 || actor != t_guardActor)
+            return _guardHook!.OriginalFunction(actor, hit);
+        t_guardReached = true;
+        try
+        {
+            nint x = *(nint*)(actor + _gateOff1);
+            nint y = x != 0 ? *(nint*)(x + _gateOff2) : 0;
+            nint obj = y != 0 ? y + 0x150 : 0;
+            if (obj != 0 && EnsureGateHook(obj)) t_gateObj = obj;
+        }
+        catch { }
+        try { return _guardHook!.OriginalFunction(actor, hit); }
+        finally { t_gateObj = 0; }
+    }
+
+    private nint GateImpl(nint obj)
+    {
+        nint r = _gateHook!.OriginalFunction(obj);
+        if (obj != 0 && obj == t_gateObj)
+        {
+            t_gateOrig = (int)r;
+            t_gateObj = 0;                 // only the first question of this hit
+            if (r == 0) return 1;
+        }
+        return r;
+    }
+
+    private nint PerfectGuardCheckImpl(nint comp, nint hit)
+    {
+        nint r = _pgCheckHook!.OriginalFunction(comp, hit);
+        if (t_guardActor == 0 || comp != t_guardActor + _guardCompOff) return r;
+        t_checkOrig = (int)(r & 0xFF);
+        if ((r & 0xFF) == 0)
+        {
+            try
+            {
+                // keep the game's own rules: unguardable attacks and states that cannot guard
+                if ((*(byte*)(hit + 0xEA) & 4) != 0) return r;
+                nint owner = *(nint*)(comp + 0x10);
+                if (owner == 0) return r;
+                uint state = (uint)(*(int*)(owner + 0x15318) - 0x30);
+                if (state < 0x19) return r;
+                ((delegate* unmanaged<nint, nint, void>)_pgSuccessFn)(comp, hit);
+                r = (r & ~(nint)0xFF) | 1;
+            }
+            catch { return r; }
+        }
+        t_guardForced = true;
+        return r;
+    }
+
+    private bool EnsureGateHook(nint obj)
+    {
+        nint vtbl = *(nint*)obj;
+        if (vtbl == 0) return false;
+        nint fn = *(nint*)(vtbl + 0xC0);
+        if (fn == 0) return false;
+        if (_hookedGateFn == fn) return true;
+        lock (_hookLock)
+        {
+            if (_hookedGateFn == fn) return true;
+            if (_hookedGateFn != 0) { Write($"WARN 格擋狀態函數改變了 (+0x{(long)fn - s_base:X})"); return false; }
+            _gateImpl = GateImpl;
+            _gateHook = _hooks!.CreateHook(_gateImpl, (long)fn).Activate();
+            _hookedGateFn = fn;
+            Write($"# guard gate hooked @+0x{(long)fn - s_base:X}");
+            return true;
+        }
     }
 
     private nint WindowImpl(nint dodgeComponent)
@@ -481,10 +636,11 @@ public sealed unsafe class Mod : IMod
     [DllImport("user32.dll")] private static extern uint MapVirtualKeyW(uint code, uint mapType);
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vKey);
 
-    private void PressDodge()
+    private void PressDodge() => PressKey(_dodgeVk);
+
+    private void PressKey(int vk)
     {
         _lastInjection = Now;
-        int vk = _dodgeVk;
         double hold = _pressHold;
         ThreadPool.QueueUserWorkItem(_ =>
         {
@@ -528,7 +684,7 @@ public sealed unsafe class Mod : IMod
     private string ModeText() => Mode switch
     {
         AutoMode.Dodge => "自動閃避",
-        AutoMode.Guard => "自動格擋（收集資料中）",
+        AutoMode.Guard => "自動格擋（測試版）",
         _ => "自動：關閉",
     };
 
@@ -647,7 +803,7 @@ public sealed unsafe class Mod : IMod
             var (text, color) = Mode switch
             {
                 AutoMode.Dodge => ("◆ 自動閃避", Rgb(80, 220, 255)),
-                AutoMode.Guard => ("■ 自動格擋（收集資料中）", Rgb(255, 170, 40)),
+                AutoMode.Guard => ("■ 自動格擋", Rgb(255, 170, 40)),
                 _ => ("○ 自動：關閉", Rgb(170, 170, 170)),
             };
             // dark outline so the text stays readable on bright scenes
@@ -763,7 +919,9 @@ public sealed unsafe class Mod : IMod
                 "; Overlay：遊戲畫面左上角顯示目前模式（只有你看得到）\n" +
                 "Overlay=true\n" +
                 "; 成功精準閃避後的冷卻秒數\n" +
-                "Cooldown=2\n", new UTF8Encoding(false));
+                "Cooldown=2\n" +
+                "; 成功精準格擋後的冷卻秒數（格擋沒有無敵時間，預設 0）\n" +
+                "GuardCooldown=0\n", new UTF8Encoding(false));
         }
         foreach (var raw in File.ReadAllLines(path))
         {
@@ -787,6 +945,7 @@ public sealed unsafe class Mod : IMod
                     else if (v.Length == 1 && char.IsLetterOrDigit(v[0])) { _guardVk = char.ToUpperInvariant(v[0]); _guardKeyName = v.ToUpperInvariant(); }
                     break;
                 case "cooldown": if (double.TryParse(v, out var c) && c >= 0) _cooldown = c; break;
+                case "guardcooldown": if (double.TryParse(v, out var gc) && gc >= 0) _guardCooldown = gc; break;
             }
         }
     }
@@ -910,6 +1069,52 @@ public sealed unsafe class Mod : IMod
         _dodgeCompOffset = compOff;
         _windowSlot = slot;
         function = (nint)(text + from + start);
+        return true;
+    }
+
+    // Guard handler, called from the receive-hit handler:
+    //   4C 89 E9 48 89 DA E8 <guard> 48 8D 8F ?? ?? ?? ?? BA 4B A8 85 1C E8
+    // guard handler start: ... 48 8B 81 <off1> 48 8B 88 <off2> 48 8B 81 50 01 00 00 48 81 C1 50 01 00 00 FF 90 C0 00 00 00
+    // perfect-guard check: first "48 89 D9 48 89 FA E8 <check>" inside the guard handler (after "48 8D 9E <compOff>")
+    // check success tail: 48 89 F9 48 89 F2 E8 <success> B0 01
+    private bool TryLocateGuard(byte* text, int size, out nint guardFn, out nint check)
+    {
+        guardFn = 0; check = 0;
+        int at = FindUnique(text, size, new byte?[]
+        {
+            0x4C, 0x89, 0xE9, 0x48, 0x89, 0xDA, 0xE8, null, null, null, null,
+            0x48, 0x8D, 0x8F, null, null, null, null, 0xBA, 0x4B, 0xA8, 0x85, 0x1C, 0xE8,
+        });
+        if (at < 0) return false;
+        byte* g = text + at + 11 + *(int*)(text + at + 7);
+        // gate
+        int gi = -1;
+        for (int i = 0; i < 0x40; i++)
+            if (g[i] == 0x48 && g[i + 1] == 0x8B && g[i + 2] == 0x81 && g[i + 7] == 0x48 && g[i + 8] == 0x8B && g[i + 9] == 0x88 &&
+                g[i + 14] == 0x48 && g[i + 15] == 0x8B && g[i + 16] == 0x81 && *(int*)(g + i + 17) == 0x150 &&
+                g[i + 28] == 0xFF && g[i + 29] == 0x90 && *(int*)(g + i + 30) == 0xC0) { gi = i; break; }
+        if (gi < 0) return false;
+        _gateOff1 = *(int*)(g + gi + 3);
+        _gateOff2 = *(int*)(g + gi + 10);
+        // guard component + check call
+        int ci = -1, compOff = 0;
+        for (int i = 0; i < 0x200; i++)
+        {
+            if (g[i] == 0x48 && g[i + 1] == 0x8D && g[i + 2] == 0x9E) compOff = *(int*)(g + i + 3);
+            if (g[i] == 0x48 && g[i + 1] == 0x89 && g[i + 2] == 0xD9 && g[i + 3] == 0x48 && g[i + 4] == 0x89 && g[i + 5] == 0xFA && g[i + 6] == 0xE8)
+            { ci = i; break; }
+        }
+        if (ci < 0 || compOff == 0) return false;
+        byte* c = g + ci + 11 + *(int*)(g + ci + 7);
+        int si = -1;
+        for (int i = 0; i < 0x100; i++)
+            if (c[i] == 0x48 && c[i + 1] == 0x89 && c[i + 2] == 0xF9 && c[i + 3] == 0x48 && c[i + 4] == 0x89 && c[i + 5] == 0xF2 &&
+                c[i + 6] == 0xE8 && c[i + 11] == 0xB0 && c[i + 12] == 0x01) { si = i; break; }
+        if (si < 0) return false;
+        _pgSuccessFn = (nint)(c + si + 11 + *(int*)(c + si + 7));
+        _guardCompOff = compOff;
+        guardFn = (nint)g;
+        check = (nint)c;
         return true;
     }
 
