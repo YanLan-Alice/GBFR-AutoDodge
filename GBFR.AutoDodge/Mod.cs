@@ -307,13 +307,9 @@ public sealed unsafe class Mod : IMod
         if (_perfectDuringCall)
         {
             _cooldownUntil = now + _cooldown;
-            if (now - _lastManualDodge < _manualDodgeGrace)
-                Write($"OK   遊戲觸發精準閃避（你剛自己按了閃避，不再補按），冷卻 {_cooldown}s  (hitflags=0x{flags:X})");
-            else
-            {
-                PressDodge();
-                Write($"OK   遊戲觸發精準閃避，已按下閃避鍵，冷卻 {_cooldown}s  (hitflags=0x{flags:X})");
-            }
+            bool manual = now - _lastManualDodge < _manualDodgeGrace;
+            PressDodge();
+            Write($"OK   遊戲觸發精準閃避，已按下閃避鍵{(manual ? "（你剛自己閃過但沒精準，補閃一次）" : "")}，冷卻 {_cooldown}s  (hitflags=0x{flags:X})");
         }
         else
         {
