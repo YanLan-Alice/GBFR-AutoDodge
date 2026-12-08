@@ -100,15 +100,11 @@ public sealed unsafe class Mod : IMod
     private ILogger? _logger;
     private IHook<ProcessHitFn>? _hitHook;
     private IHook<ReceiveHitFn>? _receiveHook;
-    private IHook<WindowCheckFn>? _windowHook;
     private IHook<GuardFn>? _guardHook;
     private IHook<PerfectGuardCheckFn>? _pgCheckHook;
-    private IHook<GuardGateFn>? _gateHook;
     private GuardFn? _guardImpl;
     private PerfectGuardCheckFn? _pgCheckImpl;
-    private GuardGateFn? _gateImpl;
     private nint _pgSuccessFn;          // called by the game when a perfect guard is accepted
-    private nint _hookedGateFn;
     private int _gateOff1, _gateOff2;   // guard handler: [[actor+off1]+off2]+0x150 -> "guard state" object
     private int _guardCompOff;          // actor + off = guard component passed to the perfect-guard check
     [ThreadStatic] private static nint t_guardActor;     // actor for which a perfect guard is being forced
@@ -118,9 +114,7 @@ public sealed unsafe class Mod : IMod
     private IHook<AddStatusFn>? _addStatusHook;
     private ProcessHitFn? _hitImpl;
     private ReceiveHitFn? _receiveImpl;
-    private WindowCheckFn? _windowImpl;
     private AddStatusFn? _addStatusImpl;
-    private nint _hookedWindowFn;
     private readonly object _hookLock = new();
 
     private int _actorOffset;    // receive-hit 'this' + actorOffset = actor (negative)
@@ -202,7 +196,7 @@ public sealed unsafe class Mod : IMod
         {
             var dir = loader.GetDirectoryForModId(ModId);
             _file = new StreamWriter(Path.Combine(dir, "autododge_log.txt"), append: false, new UTF8Encoding(false)) { AutoFlush = true };
-            Write($"# GBFR AutoDodge v0.16 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            Write($"# GBFR AutoDodge v0.17b log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
             LoadConfig(Path.Combine(dir, "autododge.ini"));
 
             if (loader.GetController<Reloaded.Hooks.ReloadedII.Interfaces.IReloadedHooks>() is not { } controller ||
@@ -349,7 +343,7 @@ public sealed unsafe class Mod : IMod
         string reason = Decide(now);
         int st = ActionState(self + _actorOffset);
         if (reason == "INTERVENE" && CannotAct(st)) reason = "cannot-act";
-        if (reason == "INTERVENE" && HasActiveStatus(self, out var inv)) reason = inv == StatusIllusion ? "illusion" : "invincible-status";
+        DumpListedStatus(self, "閃避");
         if (reason != "INTERVENE" && now - _lastManualGuard < 1.0)
         {
             ulong gf = 0;
@@ -419,9 +413,36 @@ public sealed unsafe class Mod : IMod
 
     // Reads the player's active statuses directly, so invincibility from any source
     // (a teammate's shield, skills, sigils) is seen even if it never went through AddStatus.
-    private bool HasActiveStatus(nint self, out int which)
+    private readonly HashSet<nint> _dumpedStatusObjs = new();
+
+    // v0.17: diagnostic only. The list also seems to hold statuses that have already ended,
+    // so finding id 6/9 there no longer blocks auto-dodge; the object is dumped to the log
+    // so the "still active" field can be found.
+    private void DumpListedStatus(nint self, string where)
     {
-        which = 0;
+        if (!HasActiveStatus(self, out var id, out var obj)) return;
+        if (_dumpedStatusObjs.Count >= 60 || !_dumpedStatusObjs.Add(obj)) return;
+        var sb = new StringBuilder();
+        try
+        {
+            for (int o = 0; o < 0x80; o += 4)
+            {
+                int iv = *(int*)(obj + o);
+                float fv = *(float*)(obj + o);
+                sb.Append(o == 0x50 ? "[" : " ").Append($"{o:X2}:");
+                sb.Append(fv != 0 && Math.Abs(fv) > 1e-4 && Math.Abs(fv) < 1e7 && (iv & 0x7F800000) != 0 ? fv.ToString("0.###") : iv.ToString("X"));
+            }
+        }
+        catch { }
+        Write($"SLIST {where} 狀態列表裡有 id={id} obj=0x{obj:X} 距離上次記到的無敵 {Now - _lastInvGrant:0.0}s :{sb}");
+    }
+    private double _lastInvGrant = -1000;
+
+    private bool HasActiveStatus(nint self, out int which) => HasActiveStatus(self, out which, out _);
+
+    private bool HasActiveStatus(nint self, out int which, out nint found)
+    {
+        which = 0; found = 0;
         if (_statusListOff == 0) return false;
         try
         {
@@ -433,7 +454,7 @@ public sealed unsafe class Mod : IMod
                 nint st = *(nint*)p;
                 if (st == 0) continue;
                 int id = *(int*)(st + _statusIdOff);
-                if (id == StatusInvincible || id == StatusIllusion) { which = id; return true; }
+                if (id == StatusInvincible || id == StatusIllusion) { which = id; found = st; return true; }
             }
         }
         catch { }
@@ -457,7 +478,7 @@ public sealed unsafe class Mod : IMod
         string reason = DecideGuard(now);
         int gst = ActionState(self + _actorOffset);
         if (reason == "INTERVENE" && CannotAct(gst)) reason = "cannot-act";
-        if (reason == "INTERVENE" && HasActiveStatus(self, out var ginv)) reason = ginv == StatusIllusion ? "illusion" : "invincible-status";
+        DumpListedStatus(self, "格擋");
         ulong flags = 0;
         try { flags = *(ulong*)(hit + 0xE8); } catch { }
         if (reason != "INTERVENE")
@@ -507,17 +528,6 @@ public sealed unsafe class Mod : IMod
         finally { t_gateObj = 0; }
     }
 
-    private nint GateImpl(nint obj)
-    {
-        nint r = _gateHook!.OriginalFunction(obj);
-        if (obj != 0 && obj == t_gateObj)
-        {
-            t_gateOrig = (int)r;
-            t_gateObj = 0;                 // only the first question of this hit
-            if (r == 0) return 1;
-        }
-        return r;
-    }
 
     private nint PerfectGuardCheckImpl(nint comp, nint hit)
     {
@@ -543,34 +553,49 @@ public sealed unsafe class Mod : IMod
         return r;
     }
 
+    private sealed class GateHookEntry
+    {
+        public IHook<GuardGateFn>? Hook;
+        public GuardGateFn? Impl;
+    }
+    private readonly Dictionary<nint, GateHookEntry> _gateHooks = new();
+
     private bool EnsureGateHook(nint obj)
     {
         nint vtbl = *(nint*)obj;
         if (vtbl == 0) return false;
         nint fn = *(nint*)(vtbl + 0xC0);
         if (fn == 0) return false;
-        if (_hookedGateFn == fn) return true;
         lock (_hookLock)
         {
-            if (_hookedGateFn == fn) return true;
-            if (_hookedGateFn != 0) { Write($"WARN 格擋狀態函數改變了 (+0x{(long)fn - s_base:X})"); return false; }
-            _gateImpl = GateImpl;
-            _gateHook = _hooks!.CreateHook(_gateImpl, (long)fn).Activate();
-            _hookedGateFn = fn;
-            Write($"# guard gate hooked @+0x{(long)fn - s_base:X}");
+            if (_gateHooks.ContainsKey(fn)) return true;
+            var entry = new GateHookEntry();
+            entry.Impl = o =>
+            {
+                nint r = entry.Hook!.OriginalFunction(o);
+                if (o != 0 && o == t_gateObj)
+                {
+                    t_gateOrig = (int)r;
+                    t_gateObj = 0;                 // only the first question of this hit
+                    if (r == 0) return 1;
+                }
+                return r;
+            };
+            entry.Hook = _hooks!.CreateHook(entry.Impl, (long)fn).Activate();
+            _gateHooks[fn] = entry;
+            Write($"# guard gate hooked @+0x{(long)fn - s_base:X} (共 {_gateHooks.Count} 個)");
             return true;
         }
     }
 
-    private nint WindowImpl(nint dodgeComponent)
+    // Some characters (e.g. Sandalphon) use their own dodge component class, so each
+    // distinct "in perfect-dodge window" function gets its own hook.
+    private sealed class WindowHookEntry
     {
-        if (dodgeComponent != 0 && dodgeComponent == t_forceComp)
-        {
-            t_forceComp = 0;   // only one forced perfect dodge per intervention
-            return 1;
-        }
-        return _windowHook!.OriginalFunction(dodgeComponent);
+        public IHook<WindowCheckFn>? Hook;
+        public WindowCheckFn? Impl;
     }
+    private readonly Dictionary<nint, WindowHookEntry> _windowHooks = new();
 
     private bool EnsureWindowHook(nint comp)
     {
@@ -580,19 +605,22 @@ public sealed unsafe class Mod : IMod
             if (vtbl == 0) return false;
             nint fn = *(nint*)(vtbl + _windowSlot);
             if (fn == 0) return false;
-            if (_hookedWindowFn == fn) return true;
             lock (_hookLock)
             {
-                if (_hookedWindowFn == fn) return true;
-                if (_hookedWindowFn != 0)
+                if (_windowHooks.ContainsKey(fn)) return true;
+                var entry = new WindowHookEntry();
+                entry.Impl = c =>
                 {
-                    Write($"WARN 閃避元件的判定函數改變了 (+0x{(long)fn - s_base:X})，不處理");
-                    return false;
-                }
-                _windowImpl = WindowImpl;
-                _windowHook = _hooks!.CreateHook(_windowImpl, (long)fn).Activate();
-                _hookedWindowFn = fn;
-                Write($"# window check hooked @+0x{(long)fn - s_base:X}");
+                    if (c != 0 && c == t_forceComp)
+                    {
+                        t_forceComp = 0;   // only one forced perfect dodge per intervention
+                        return 1;
+                    }
+                    return entry.Hook!.OriginalFunction(c);
+                };
+                entry.Hook = _hooks!.CreateHook(entry.Impl, (long)fn).Activate();
+                _windowHooks[fn] = entry;
+                Write($"# window check hooked @+0x{(long)fn - s_base:X} (共 {_windowHooks.Count} 個)");
                 return true;
             }
         }
@@ -636,6 +664,7 @@ public sealed unsafe class Mod : IMod
             {
                 var t = Now;
                 if (t >= _invincibleUntil) _invincibleUntil = t + duration;   // the game does not refresh a running one
+                if (statusId == StatusInvincible) _lastInvGrant = t;
                 if (t_inReceive) _perfectDuringCall = true;
             }
             if (player && statusId == StatusStun && duration > 0 && duration < 1000)
