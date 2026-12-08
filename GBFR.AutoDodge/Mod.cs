@@ -200,7 +200,7 @@ public sealed unsafe class Mod : IMod
         {
             var dir = loader.GetDirectoryForModId(ModId);
             _file = new StreamWriter(Path.Combine(dir, "autododge_log.txt"), append: false, new UTF8Encoding(false)) { AutoFlush = true };
-            Write($"# GBFR AutoDodge v0.23 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            Write($"# GBFR AutoDodge v0.24 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
             LoadConfig(Path.Combine(dir, "autododge.ini"));
 
             if (loader.GetController<Reloaded.Hooks.ReloadedII.Interfaces.IReloadedHooks>() is not { } controller ||
@@ -581,6 +581,21 @@ public sealed unsafe class Mod : IMod
         Write($"HDUMP {tag}{sb}");
     }
 
+    // Lucifer's Sky Star ring shock (the one carrying Max HP down), from its hit record:
+    // type 0x20004, 0.7 / 22.5 / 1.5, payload 6 / 0x12 / 100.
+    private static bool IsLuciferSkyStarRing(nint hit)
+    {
+        try
+        {
+            return *(uint*)(hit + 0xC4) == 0x20004 &&
+                   *(uint*)(hit + 0xF4) == 0x41B40000 &&
+                   *(uint*)(hit + 0xFC) == 6 &&
+                   *(uint*)(hit + 0x140) == 0x12 &&
+                   *(uint*)(hit + 0x16C) == 0x64;
+        }
+        catch { return false; }
+    }
+
     private string DecideGuard(double now)
     {
         if (now < _invincibleUntil) return "invincible";
@@ -609,6 +624,12 @@ public sealed unsafe class Mod : IMod
         }
 
         try { if (_hitDumps < 150) fixed (byte* dst = _hitSnap) Buffer.MemoryCopy((void*)hit, dst, 0x170, 0x170); } catch { }
+        if (IsLuciferSkyStarRing(hit))
+        {
+            // Its max-HP-down lands even through a real perfect guard; a forced one would erase it.
+            Write("GRING 路西法天星的圓圈：不強制精準格擋，照遊戲規則處理");
+            return _receiveHook!.OriginalFunction(self, hit, a3, a4);
+        }
         t_guardActor = self + _actorOffset;
         t_guardReached = false; t_guardForced = false; t_windowUsed = false; t_gateOrig = -1; t_checkOrig = -1;
         nint result;
@@ -626,7 +647,7 @@ public sealed unsafe class Mod : IMod
             // The key press is delayed by the reuse window: pressed at once it opened a fresh
             // perfect-guard window that turned the next hit (Lucifer's ring) into a second
             // perfect guard a player would never get.
-            if (press) { PressKey(_guardVk, PerfectGuardReuse); _lastGuardPress = now; }
+            if (press) { PressKey(_guardVk); _lastGuardPress = now; }
             DumpHit(hit, "GOK");
             Write($"GOK  遊戲觸發精準格擋{(already ? "（你自己就擋到了）" : press ? "，已按下格擋鍵" : "（連段，剛按過格擋鍵）")}  (hitflags=0x{flags:X} gate={t_gateOrig} ret=0x{result:X})");
         }
