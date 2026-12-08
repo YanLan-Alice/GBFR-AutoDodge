@@ -113,7 +113,8 @@ public sealed unsafe class Mod : IMod
     [ThreadStatic] private static int t_gateOrig, t_checkOrig;
     [ThreadStatic] private static bool t_windowUsed;
     private double _lastPerfectGuard = -100;
-    private const double PerfectGuardReuse = 0.25;
+    private double _lastForcedGuard = -100;
+    private const double PerfectGuardReuse = 0.15;
     private IHook<AddStatusFn>? _addStatusHook;
     private ProcessHitFn? _hitImpl;
     private ReceiveHitFn? _receiveImpl;
@@ -199,7 +200,7 @@ public sealed unsafe class Mod : IMod
         {
             var dir = loader.GetDirectoryForModId(ModId);
             _file = new StreamWriter(Path.Combine(dir, "autododge_log.txt"), append: false, new UTF8Encoding(false)) { AutoFlush = true };
-            Write($"# GBFR AutoDodge v0.20 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            Write($"# GBFR AutoDodge v0.21 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
             LoadConfig(Path.Combine(dir, "autododge.ini"));
 
             if (loader.GetController<Reloaded.Hooks.ReloadedII.Interfaces.IReloadedHooks>() is not { } controller ||
@@ -616,7 +617,7 @@ public sealed unsafe class Mod : IMod
             Write($"GOK  遊戲觸發精準格擋{(already ? "（你自己就擋到了）" : press ? "，已按下格擋鍵" : "（連段，剛按過格擋鍵）")}  (hitflags=0x{flags:X} gate={t_gateOrig} ret=0x{result:X})");
         }
         else if (t_windowUsed)
-            Write($"GUSED 0.25 秒內剛精準格擋過，這一下不再強制（跟手動一樣），照常受擊  (hitflags=0x{flags:X})");
+            Write($"GUSED 0.15 秒內剛精準格擋過，這一下不再強制（跟手動一樣），照常受擊  (hitflags=0x{flags:X})");
         else if (!t_guardReached)
             Write($"GMISS 這次攻擊沒有進入格擋判定，照常受擊  (hitflags=0x{flags:X} ea=0x{ea:X} ret=0x{result:X})");
         else
@@ -646,6 +647,14 @@ public sealed unsafe class Mod : IMod
     {
         nint r = _pgCheckHook!.OriginalFunction(comp, hit);
         bool localComp = _localActor != 0 && comp == _localActor + _guardCompOff;
+        // Right after a forced perfect guard the mod pressed the guard key itself, which opens a
+        // fresh perfect-guard window the player never earned: a hit landing inside it (Lucifer's
+        // ring 0.04 s after the laser) must not become a second perfect guard.
+        if (localComp && (r & 0xFF) != 0 && Now - _lastForcedGuard < PerfectGuardReuse)
+        {
+            if (t_guardActor != 0) t_windowUsed = true;
+            return r & ~(nint)0xFF;
+        }
         if (localComp && (r & 0xFF) != 0) _lastPerfectGuard = Now;
         if (t_guardActor == 0 || comp != t_guardActor + _guardCompOff) return r;
         t_checkOrig = (int)(r & 0xFF);
@@ -669,6 +678,7 @@ public sealed unsafe class Mod : IMod
                 ((delegate* unmanaged<nint, nint, void>)_pgSuccessFn)(comp, hit);
                 r = (r & ~(nint)0xFF) | 1;
                 _lastPerfectGuard = Now;
+                _lastForcedGuard = Now;
             }
             catch { return r; }
         }
