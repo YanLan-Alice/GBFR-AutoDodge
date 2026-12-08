@@ -200,7 +200,7 @@ public sealed unsafe class Mod : IMod
         {
             var dir = loader.GetDirectoryForModId(ModId);
             _file = new StreamWriter(Path.Combine(dir, "autododge_log.txt"), append: false, new UTF8Encoding(false)) { AutoFlush = true };
-            Write($"# GBFR AutoDodge v0.21 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            Write($"# GBFR AutoDodge v0.22 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
             LoadConfig(Path.Combine(dir, "autododge.ini"));
 
             if (loader.GetController<Reloaded.Hooks.ReloadedII.Interfaces.IReloadedHooks>() is not { } controller ||
@@ -440,11 +440,19 @@ public sealed unsafe class Mod : IMod
             lock (_invObjs)
             {
                 _invSeenNow.Clear();
+                _hpDownSeenNow.Clear();
                 for (nint p = b; p < e; p += 8)
                 {
                     nint st = *(nint*)p;
                     if (st == 0) continue;
                     int id = *(int*)(st + _statusIdOff);
+                    if (id == StatusMaxHpDown)
+                    {
+                        _hpDownSeenNow.Add(st);
+                        if (_hpDownObjs.Add(st))
+                            Write($"DEBUF 身上出現「血量上限減少」(id 37) obj=0x{st:X}");
+                        continue;
+                    }
                     if (id != StatusInvincible && id != StatusIllusion) continue;
                     float dur = *(float*)(st + StatusDurationOffset);
                     _invSeenNow.Add(st);
@@ -472,6 +480,7 @@ public sealed unsafe class Mod : IMod
                         }
                     }
                 }
+                _hpDownObjs.IntersectWith(_hpDownSeenNow);
                 if (_invObjs.Count > _invSeenNow.Count)
                 {
                     var gone = new List<nint>();
@@ -483,6 +492,8 @@ public sealed unsafe class Mod : IMod
         catch { }
     }
     private int _invLogs, _invDumps;
+    private const int StatusMaxHpDown = 37;
+    private readonly HashSet<nint> _hpDownObjs = new(), _hpDownSeenNow = new();
     private readonly Dictionary<nint, double> _invDumpAt = new();
 
     private bool InvincibleNow(out int which)
@@ -617,7 +628,10 @@ public sealed unsafe class Mod : IMod
             Write($"GOK  遊戲觸發精準格擋{(already ? "（你自己就擋到了）" : press ? "，已按下格擋鍵" : "（連段，剛按過格擋鍵）")}  (hitflags=0x{flags:X} gate={t_gateOrig} ret=0x{result:X})");
         }
         else if (t_windowUsed)
+        {
+            DumpHit(hit, "GUSED");
             Write($"GUSED 0.15 秒內剛精準格擋過，這一下不再強制（跟手動一樣），照常受擊  (hitflags=0x{flags:X})");
+        }
         else if (!t_guardReached)
             Write($"GMISS 這次攻擊沒有進入格擋判定，照常受擊  (hitflags=0x{flags:X} ea=0x{ea:X} ret=0x{result:X})");
         else
