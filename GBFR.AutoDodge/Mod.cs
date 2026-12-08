@@ -115,7 +115,6 @@ public sealed unsafe class Mod : IMod
     private double _lastPerfectGuard = -100;
     private double _lastForcedGuard = -100;
     [ThreadStatic] private static nint t_noPerfectComp;
-    private const double RingBlockAfterPress = 0.3;
     private const double PerfectGuardReuse = 0.1;
     private IHook<AddStatusFn>? _addStatusHook;
     private ProcessHitFn? _hitImpl;
@@ -202,7 +201,7 @@ public sealed unsafe class Mod : IMod
         {
             var dir = loader.GetDirectoryForModId(ModId);
             _file = new StreamWriter(Path.Combine(dir, "autododge_log.txt"), append: false, new UTF8Encoding(false)) { AutoFlush = true };
-            Write($"# GBFR AutoDodge v0.26 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            Write($"# GBFR AutoDodge v0.27 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
             LoadConfig(Path.Combine(dir, "autododge.ini"));
 
             if (loader.GetController<Reloaded.Hooks.ReloadedII.Interfaces.IReloadedHooks>() is not { } controller ||
@@ -589,11 +588,11 @@ public sealed unsafe class Mod : IMod
     {
         try
         {
-            return *(uint*)(hit + 0xC4) == 0x20004 &&
-                   *(uint*)(hit + 0xF4) == 0x41B40000 &&
-                   *(uint*)(hit + 0xFC) == 6 &&
-                   *(uint*)(hit + 0x140) == 0x12 &&
-                   *(uint*)(hit + 0x16C) == 0x64;
+            // purple Sky Star: type 0x20004, 22.5; white Sky Star: type 0, 15.0
+            uint f4 = *(uint*)(hit + 0xF4);
+            return *(uint*)(hit + 0xFC) == 6 &&
+                   *(uint*)(hit + 0x16C) == 0x64 &&
+                   (f4 == 0x41B40000 || f4 == 0x41700000);
         }
         catch { return false; }
     }
@@ -631,8 +630,10 @@ public sealed unsafe class Mod : IMod
             // Its max-HP-down lands even through a real perfect guard; a forced one would erase it.
             // A guard-key press the mod made just before would hand the ring a perfect-guard
             // window the player never earned (the laser before it already used theirs).
-            bool modPress = now - _lastGuardPress < RingBlockAfterPress;
-            Write($"GRING 路西法天星的圓圈：不強制精準格擋，照遊戲規則處理{(modPress ? $"（{now - _lastGuardPress:0.00}s 前 mod 剛補按過 R，這次判定不給精準）" : "")}");
+            // Only a guard press of the player's own may earn a perfect guard on the ring: with a
+            // widened perfect-guard window even a press the mod made 0.5 s earlier still counts.
+            bool modPress = _lastGuardPress > _lastManualGuard;
+            Write($"GRING 路西法天星的圓圈：不強制精準格擋，照遊戲規則處理{(modPress ? $"（最近一次 R 是 mod 在 {now - _lastGuardPress:0.00}s 前補按的，這次判定不給精準）" : "（最近一次 R 是你自己按的，照遊戲判定）")}");
             if (!modPress) return _receiveHook!.OriginalFunction(self, hit, a3, a4);
             t_noPerfectComp = self + _actorOffset + _guardCompOff;
             try { return _receiveHook!.OriginalFunction(self, hit, a3, a4); }
