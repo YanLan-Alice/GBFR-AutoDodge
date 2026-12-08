@@ -196,7 +196,7 @@ public sealed unsafe class Mod : IMod
         {
             var dir = loader.GetDirectoryForModId(ModId);
             _file = new StreamWriter(Path.Combine(dir, "autododge_log.txt"), append: false, new UTF8Encoding(false)) { AutoFlush = true };
-            Write($"# GBFR AutoDodge v0.17b log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            Write($"# GBFR AutoDodge v0.19 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
             LoadConfig(Path.Combine(dir, "autododge.ini"));
 
             if (loader.GetController<Reloaded.Hooks.ReloadedII.Interfaces.IReloadedHooks>() is not { } controller ||
@@ -273,6 +273,7 @@ public sealed unsafe class Mod : IMod
         bool local = false;
         try { local = _localActor != 0 && ReadTarget(a1) == _localActor; } catch { }
         if (!local) return _hitHook!.OriginalFunction(a1, a2, a3, a4);
+        ScanInvincible(_localActor - _actorOffset);
         bool outer = !t_inHit;
         if (outer) { t_inHit = true; t_receiveSeen = false; }
         try { return _hitHook!.OriginalFunction(a1, a2, a3, a4); }
@@ -343,7 +344,8 @@ public sealed unsafe class Mod : IMod
         string reason = Decide(now);
         int st = ActionState(self + _actorOffset);
         if (reason == "INTERVENE" && CannotAct(st)) reason = "cannot-act";
-        DumpListedStatus(self, "閃避");
+        ScanInvincible(self);
+        if (reason == "INTERVENE" && InvincibleNow(out var inv)) reason = inv == StatusIllusion ? "illusion" : "invincible-status";
         if (reason != "INTERVENE" && now - _lastManualGuard < 1.0)
         {
             ulong gf = 0;
@@ -413,6 +415,72 @@ public sealed unsafe class Mod : IMod
 
     // Reads the player's active statuses directly, so invincibility from any source
     // (a teammate's shield, skills, sigils) is seen even if it never went through AddStatus.
+    // ---- invincibility from any source --------------------------------------------
+    // The player's active-status list (the one the game itself scans for id 6) also keeps
+    // entries after they end, so each invincible/illusion entry is timed by us: active from
+    // the moment it first appears until its own duration (float at +0x7C) has passed.
+    private readonly Dictionary<nint, (double first, float dur, int id)> _invObjs = new();
+    private readonly HashSet<nint> _invSeenNow = new();
+    private const int StatusDurationOffset = 0x7C;
+
+    // receiveThis = actor + 0xE80 (the receive-hit handler's 'this')
+    private void ScanInvincible(nint receiveThis)
+    {
+        if (_statusListOff == 0 || receiveThis == 0) return;
+        double now = Now;
+        try
+        {
+            nint b = *(nint*)(receiveThis + _statusListOff);
+            nint e = *(nint*)(receiveThis + _statusListOff + 8);
+            if (b == 0 || e < b || e - b > 8 * 512) return;
+            lock (_invObjs)
+            {
+                _invSeenNow.Clear();
+                for (nint p = b; p < e; p += 8)
+                {
+                    nint st = *(nint*)p;
+                    if (st == 0) continue;
+                    int id = *(int*)(st + _statusIdOff);
+                    if (id != StatusInvincible && id != StatusIllusion) continue;
+                    float dur = *(float*)(st + StatusDurationOffset);
+                    _invSeenNow.Add(st);
+                    if (!_invObjs.TryGetValue(st, out var v) || v.dur != dur || v.id != id)
+                    {
+                        _invObjs[st] = (now, dur, id);
+                        if (_invLogs < 300)
+                        {
+                            _invLogs++;
+                            Write($"INV  身上出現{(id == StatusIllusion ? "幻影" : "無敵")}（任何來源）持續 {dur:0.##}s  obj=0x{st:X}");
+                        }
+                    }
+                }
+                if (_invObjs.Count > _invSeenNow.Count)
+                {
+                    var gone = new List<nint>();
+                    foreach (var k in _invObjs.Keys) if (!_invSeenNow.Contains(k)) gone.Add(k);
+                    foreach (var k in gone) _invObjs.Remove(k);
+                }
+            }
+        }
+        catch { }
+    }
+    private int _invLogs;
+
+    private bool InvincibleNow(out int which)
+    {
+        which = 0;
+        double now = Now;
+        lock (_invObjs)
+        {
+            foreach (var v in _invObjs.Values)
+            {
+                if (v.dur <= 0 || v.dur > 600) continue;
+                if (now - v.first < v.dur) { which = v.id; return true; }
+            }
+        }
+        return false;
+    }
+
     private readonly HashSet<nint> _dumpedStatusObjs = new();
 
     // v0.17: diagnostic only. The list also seems to hold statuses that have already ended,
@@ -461,6 +529,28 @@ public sealed unsafe class Mod : IMod
         return false;
     }
 
+    private int _hitDumps;
+    // v0.19: dump the hit record on each perfect guard, to tell attacks that real play can
+    // never perfect-guard (Lucifer's ring shock) apart from normal ones.
+    private readonly byte[] _hitSnap = new byte[0x170];
+    private void DumpHit(nint hit, string tag)
+    {
+        if (_hitDumps >= 150 || hit == 0) return;
+        _hitDumps++;
+        var sb = new StringBuilder();
+        try
+        {
+            for (int o = 0; o < 0x170; o += 4)
+            {
+                uint v = BitConverter.ToUInt32(_hitSnap, o);
+                if (v == 0) continue;
+                sb.Append($" {o:X}:{v:X}");
+            }
+        }
+        catch { }
+        Write($"HDUMP {tag}{sb}");
+    }
+
     private string DecideGuard(double now)
     {
         if (now < _invincibleUntil) return "invincible";
@@ -478,7 +568,8 @@ public sealed unsafe class Mod : IMod
         string reason = DecideGuard(now);
         int gst = ActionState(self + _actorOffset);
         if (reason == "INTERVENE" && CannotAct(gst)) reason = "cannot-act";
-        DumpListedStatus(self, "格擋");
+        ScanInvincible(self);
+        if (reason == "INTERVENE" && InvincibleNow(out var ginv)) reason = ginv == StatusIllusion ? "illusion" : "invincible-status";
         ulong flags = 0;
         try { flags = *(ulong*)(hit + 0xE8); } catch { }
         if (reason != "INTERVENE")
@@ -487,6 +578,7 @@ public sealed unsafe class Mod : IMod
             return _receiveHook!.OriginalFunction(self, hit, a3, a4);
         }
 
+        try { if (_hitDumps < 150) fixed (byte* dst = _hitSnap) Buffer.MemoryCopy((void*)hit, dst, 0x170, 0x170); } catch { }
         t_guardActor = self + _actorOffset;
         t_guardReached = false; t_guardForced = false; t_gateOrig = -1; t_checkOrig = -1;
         nint result;
@@ -502,6 +594,7 @@ public sealed unsafe class Mod : IMod
             // multi-hit attacks: every hit is guarded, but the key is pressed at most once per 0.3 s
             bool press = !already && now - _lastGuardPress > 0.3;
             if (press) { PressKey(_guardVk); _lastGuardPress = now; }
+            DumpHit(hit, "GOK");
             Write($"GOK  遊戲觸發精準格擋{(already ? "（你自己就擋到了）" : press ? "，已按下格擋鍵" : "（連段，剛按過格擋鍵）")}  (hitflags=0x{flags:X} gate={t_gateOrig} ret=0x{result:X})");
         }
         else if (!t_guardReached)
@@ -687,9 +780,16 @@ public sealed unsafe class Mod : IMod
         }
         catch { /* ignore */ }
 
-        return _addStatusHook!.OriginalFunction(
+        var asr = _addStatusHook!.OriginalFunction(
             comp, outHandle, statusId, owner, duration, unk6, unk7, paramBegin, paramEnd,
             f10, f11, f12, f13, f14, f15);
+        try
+        {
+            if (comp != 0 && comp == _playerStatusComp && _localActor != 0)
+                ScanInvincible(_localActor - _actorOffset);
+        }
+        catch { }
+        return asr;
     }
 
     // ---- input -----------------------------------------------------------------
