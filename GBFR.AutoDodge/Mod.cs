@@ -200,7 +200,7 @@ public sealed unsafe class Mod : IMod
         {
             var dir = loader.GetDirectoryForModId(ModId);
             _file = new StreamWriter(Path.Combine(dir, "autododge_log.txt"), append: false, new UTF8Encoding(false)) { AutoFlush = true };
-            Write($"# GBFR AutoDodge v0.22 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            Write($"# GBFR AutoDodge v0.23 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
             LoadConfig(Path.Combine(dir, "autododge.ini"));
 
             if (loader.GetController<Reloaded.Hooks.ReloadedII.Interfaces.IReloadedHooks>() is not { } controller ||
@@ -623,7 +623,10 @@ public sealed unsafe class Mod : IMod
             bool already = t_checkOrig == 1;
             // multi-hit attacks: every hit is guarded, but the key is pressed at most once per 0.3 s
             bool press = !already && now - _lastGuardPress > 0.3;
-            if (press) { PressKey(_guardVk); _lastGuardPress = now; }
+            // The key press is delayed by the reuse window: pressed at once it opened a fresh
+            // perfect-guard window that turned the next hit (Lucifer's ring) into a second
+            // perfect guard a player would never get.
+            if (press) { PressKey(_guardVk, PerfectGuardReuse); _lastGuardPress = now; }
             DumpHit(hit, "GOK");
             Write($"GOK  遊戲觸發精準格擋{(already ? "（你自己就擋到了）" : press ? "，已按下格擋鍵" : "（連段，剛按過格擋鍵）")}  (hitflags=0x{flags:X} gate={t_gateOrig} ret=0x{result:X})");
         }
@@ -661,14 +664,6 @@ public sealed unsafe class Mod : IMod
     {
         nint r = _pgCheckHook!.OriginalFunction(comp, hit);
         bool localComp = _localActor != 0 && comp == _localActor + _guardCompOff;
-        // Right after a forced perfect guard the mod pressed the guard key itself, which opens a
-        // fresh perfect-guard window the player never earned: a hit landing inside it (Lucifer's
-        // ring 0.04 s after the laser) must not become a second perfect guard.
-        if (localComp && (r & 0xFF) != 0 && Now - _lastForcedGuard < PerfectGuardReuse)
-        {
-            if (t_guardActor != 0) t_windowUsed = true;
-            return r & ~(nint)0xFF;
-        }
         if (localComp && (r & 0xFF) != 0) _lastPerfectGuard = Now;
         if (t_guardActor == 0 || comp != t_guardActor + _guardCompOff) return r;
         t_checkOrig = (int)(r & 0xFF);
@@ -870,14 +865,15 @@ public sealed unsafe class Mod : IMod
 
     private void PressDodge() => PressKey(_dodgeVk);
 
-    private void PressKey(int vk)
+    private void PressKey(int vk, double delay = 0)
     {
-        _lastInjection = Now;
+        _lastInjection = Now + delay;
         double hold = _pressHold;
         ThreadPool.QueueUserWorkItem(_ =>
         {
             try
             {
+                if (delay > 0) Thread.Sleep((int)(delay * 1000));
                 SendKey(vk, true);
                 Thread.Sleep((int)(hold * 1000));
                 SendKey(vk, false);
