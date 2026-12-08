@@ -114,7 +114,9 @@ public sealed unsafe class Mod : IMod
     [ThreadStatic] private static bool t_windowUsed;
     private double _lastPerfectGuard = -100;
     private double _lastForcedGuard = -100;
-    private const double PerfectGuardReuse = 0.15;
+    [ThreadStatic] private static nint t_noPerfectComp;
+    private const double RingBlockAfterPress = 0.3;
+    private const double PerfectGuardReuse = 0.1;
     private IHook<AddStatusFn>? _addStatusHook;
     private ProcessHitFn? _hitImpl;
     private ReceiveHitFn? _receiveImpl;
@@ -200,7 +202,7 @@ public sealed unsafe class Mod : IMod
         {
             var dir = loader.GetDirectoryForModId(ModId);
             _file = new StreamWriter(Path.Combine(dir, "autododge_log.txt"), append: false, new UTF8Encoding(false)) { AutoFlush = true };
-            Write($"# GBFR AutoDodge v0.24 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            Write($"# GBFR AutoDodge v0.26 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
             LoadConfig(Path.Combine(dir, "autododge.ini"));
 
             if (loader.GetController<Reloaded.Hooks.ReloadedII.Interfaces.IReloadedHooks>() is not { } controller ||
@@ -627,8 +629,14 @@ public sealed unsafe class Mod : IMod
         if (IsLuciferSkyStarRing(hit))
         {
             // Its max-HP-down lands even through a real perfect guard; a forced one would erase it.
-            Write("GRING 路西法天星的圓圈：不強制精準格擋，照遊戲規則處理");
-            return _receiveHook!.OriginalFunction(self, hit, a3, a4);
+            // A guard-key press the mod made just before would hand the ring a perfect-guard
+            // window the player never earned (the laser before it already used theirs).
+            bool modPress = now - _lastGuardPress < RingBlockAfterPress;
+            Write($"GRING 路西法天星的圓圈：不強制精準格擋，照遊戲規則處理{(modPress ? $"（{now - _lastGuardPress:0.00}s 前 mod 剛補按過 R，這次判定不給精準）" : "")}");
+            if (!modPress) return _receiveHook!.OriginalFunction(self, hit, a3, a4);
+            t_noPerfectComp = self + _actorOffset + _guardCompOff;
+            try { return _receiveHook!.OriginalFunction(self, hit, a3, a4); }
+            finally { t_noPerfectComp = 0; }
         }
         t_guardActor = self + _actorOffset;
         t_guardReached = false; t_guardForced = false; t_windowUsed = false; t_gateOrig = -1; t_checkOrig = -1;
@@ -642,8 +650,8 @@ public sealed unsafe class Mod : IMod
         {
             _guardCooldownUntil = now + _guardCooldown;
             bool already = t_checkOrig == 1;
-            // multi-hit attacks: every hit is guarded, but the key is pressed at most once per 0.3 s
-            bool press = !already && now - _lastGuardPress > 0.3;
+            // multi-hit attacks: every hit is guarded, but the key is pressed at most once per 0.1 s
+            bool press = !already && now - _lastGuardPress > 0.1;
             // The key press is delayed by the reuse window: pressed at once it opened a fresh
             // perfect-guard window that turned the next hit (Lucifer's ring) into a second
             // perfect guard a player would never get.
@@ -654,7 +662,7 @@ public sealed unsafe class Mod : IMod
         else if (t_windowUsed)
         {
             DumpHit(hit, "GUSED");
-            Write($"GUSED 0.15 秒內剛精準格擋過，這一下不再強制（跟手動一樣），照常受擊  (hitflags=0x{flags:X})");
+            Write($"GUSED 0.1 秒內剛精準格擋過，這一下不再強制（跟手動一樣），照常受擊  (hitflags=0x{flags:X})");
         }
         else if (!t_guardReached)
             Write($"GMISS 這次攻擊沒有進入格擋判定，照常受擊  (hitflags=0x{flags:X} ea=0x{ea:X} ret=0x{result:X})");
@@ -683,6 +691,7 @@ public sealed unsafe class Mod : IMod
 
     private nint PerfectGuardCheckImpl(nint comp, nint hit)
     {
+        if (comp != 0 && comp == t_noPerfectComp) return 0;   // decided before the game's check runs, so nothing is half-done
         nint r = _pgCheckHook!.OriginalFunction(comp, hit);
         bool localComp = _localActor != 0 && comp == _localActor + _guardCompOff;
         if (localComp && (r & 0xFF) != 0) _lastPerfectGuard = Now;
