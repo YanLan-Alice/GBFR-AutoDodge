@@ -454,14 +454,14 @@ public sealed unsafe class Mod : IMod
                         var sb = new StringBuilder();
                         for (int o = 0x40; o < 0x140; o += 4)
                         {
-                            uint v = *(uint*)(st + o);
-                            if (v == 0) continue;
-                            float f = *(float*)(st + o);
-                            sb.Append($" {o:X}:").Append((v & 0x7F800000) != 0 && Math.Abs(f) < 1e6 && Math.Abs(f) > 1e-4 ? f.ToString("0.###") : v.ToString("X"));
+                            uint raw = *(uint*)(st + o);
+                            if (raw == 0) continue;
+                            float fv = *(float*)(st + o);
+                            sb.Append($" {o:X}:").Append((raw & 0x7F800000) != 0 && Math.Abs(fv) < 1e6 && Math.Abs(fv) > 1e-4 ? fv.ToString("0.###") : raw.ToString("X"));
                         }
                         Write($"INVD obj=0x{st:X} id={id}{sb}");
                     }
-                    if (!_invObjs.TryGetValue(st, out var v) || v.dur != dur || v.id != id)
+                    if (!_invObjs.TryGetValue(st, out var rec) || rec.dur != dur || rec.id != id)
                     {
                         _invObjs[st] = (now, dur, id);
                         if (_invLogs < 300)
