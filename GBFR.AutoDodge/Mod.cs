@@ -111,6 +111,9 @@ public sealed unsafe class Mod : IMod
     [ThreadStatic] private static nint t_gateObj;
     [ThreadStatic] private static bool t_guardReached, t_guardForced;
     [ThreadStatic] private static int t_gateOrig, t_checkOrig;
+    [ThreadStatic] private static bool t_windowUsed;
+    private double _lastPerfectGuard = -100;
+    private const double PerfectGuardReuse = 0.25;
     private IHook<AddStatusFn>? _addStatusHook;
     private ProcessHitFn? _hitImpl;
     private ReceiveHitFn? _receiveImpl;
@@ -196,7 +199,7 @@ public sealed unsafe class Mod : IMod
         {
             var dir = loader.GetDirectoryForModId(ModId);
             _file = new StreamWriter(Path.Combine(dir, "autododge_log.txt"), append: false, new UTF8Encoding(false)) { AutoFlush = true };
-            Write($"# GBFR AutoDodge v0.19 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            Write($"# GBFR AutoDodge v0.20 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
             LoadConfig(Path.Combine(dir, "autododge.ini"));
 
             if (loader.GetController<Reloaded.Hooks.ReloadedII.Interfaces.IReloadedHooks>() is not { } controller ||
@@ -444,6 +447,20 @@ public sealed unsafe class Mod : IMod
                     if (id != StatusInvincible && id != StatusIllusion) continue;
                     float dur = *(float*)(st + StatusDurationOffset);
                     _invSeenNow.Add(st);
+                    if (_invDumps < 250 && (!_invDumpAt.TryGetValue(st, out var lastDump) || now - lastDump >= 1.0))
+                    {
+                        _invDumpAt[st] = now;
+                        _invDumps++;
+                        var sb = new StringBuilder();
+                        for (int o = 0x40; o < 0x140; o += 4)
+                        {
+                            uint v = *(uint*)(st + o);
+                            if (v == 0) continue;
+                            float f = *(float*)(st + o);
+                            sb.Append($" {o:X}:").Append((v & 0x7F800000) != 0 && Math.Abs(f) < 1e6 && Math.Abs(f) > 1e-4 ? f.ToString("0.###") : v.ToString("X"));
+                        }
+                        Write($"INVD obj=0x{st:X} id={id}{sb}");
+                    }
                     if (!_invObjs.TryGetValue(st, out var v) || v.dur != dur || v.id != id)
                     {
                         _invObjs[st] = (now, dur, id);
@@ -464,7 +481,8 @@ public sealed unsafe class Mod : IMod
         }
         catch { }
     }
-    private int _invLogs;
+    private int _invLogs, _invDumps;
+    private readonly Dictionary<nint, double> _invDumpAt = new();
 
     private bool InvincibleNow(out int which)
     {
@@ -580,7 +598,7 @@ public sealed unsafe class Mod : IMod
 
         try { if (_hitDumps < 150) fixed (byte* dst = _hitSnap) Buffer.MemoryCopy((void*)hit, dst, 0x170, 0x170); } catch { }
         t_guardActor = self + _actorOffset;
-        t_guardReached = false; t_guardForced = false; t_gateOrig = -1; t_checkOrig = -1;
+        t_guardReached = false; t_guardForced = false; t_windowUsed = false; t_gateOrig = -1; t_checkOrig = -1;
         nint result;
         try { result = _receiveHook!.OriginalFunction(self, hit, a3, a4); }
         finally { t_guardActor = 0; t_gateObj = 0; }
@@ -597,6 +615,8 @@ public sealed unsafe class Mod : IMod
             DumpHit(hit, "GOK");
             Write($"GOK  遊戲觸發精準格擋{(already ? "（你自己就擋到了）" : press ? "，已按下格擋鍵" : "（連段，剛按過格擋鍵）")}  (hitflags=0x{flags:X} gate={t_gateOrig} ret=0x{result:X})");
         }
+        else if (t_windowUsed)
+            Write($"GUSED 0.25 秒內剛精準格擋過，這一下不再強制（跟手動一樣），照常受擊  (hitflags=0x{flags:X})");
         else if (!t_guardReached)
             Write($"GMISS 這次攻擊沒有進入格擋判定，照常受擊  (hitflags=0x{flags:X} ea=0x{ea:X} ret=0x{result:X})");
         else
@@ -625,10 +645,19 @@ public sealed unsafe class Mod : IMod
     private nint PerfectGuardCheckImpl(nint comp, nint hit)
     {
         nint r = _pgCheckHook!.OriginalFunction(comp, hit);
+        bool localComp = _localActor != 0 && comp == _localActor + _guardCompOff;
+        if (localComp && (r & 0xFF) != 0) _lastPerfectGuard = Now;
         if (t_guardActor == 0 || comp != t_guardActor + _guardCompOff) return r;
         t_checkOrig = (int)(r & 0xFF);
         if ((r & 0xFF) == 0)
         {
+            // A perfect guard uses up the guard window: a second hit right after it (Lucifer's
+            // laser + ring arrive together) cannot be perfect-guarded in real play either.
+            if (Now - _lastPerfectGuard < PerfectGuardReuse)
+            {
+                t_windowUsed = true;
+                return r;
+            }
             try
             {
                 // keep the game's own rules: unguardable attacks and states that cannot guard
@@ -639,6 +668,7 @@ public sealed unsafe class Mod : IMod
                 if (state < 0x19) return r;
                 ((delegate* unmanaged<nint, nint, void>)_pgSuccessFn)(comp, hit);
                 r = (r & ~(nint)0xFF) | 1;
+                _lastPerfectGuard = Now;
             }
             catch { return r; }
         }
@@ -756,7 +786,7 @@ public sealed unsafe class Mod : IMod
             if (player && (statusId == StatusInvincible || statusId == StatusIllusion) && duration > 0 && duration < 1000)
             {
                 var t = Now;
-                if (t >= _invincibleUntil) _invincibleUntil = t + duration;   // the game does not refresh a running one
+                _invincibleUntil = Math.Max(_invincibleUntil, t + duration);   // re-granting refreshes it (Vane's shield re-grants every 0.75 s)
                 if (statusId == StatusInvincible) _lastInvGrant = t;
                 if (t_inReceive) _perfectDuringCall = true;
             }
