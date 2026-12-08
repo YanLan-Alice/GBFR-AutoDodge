@@ -9,20 +9,18 @@ using Reloaded.Mod.Interfaces.Internal;
 namespace GBFR.AutoDodge;
 
 /// <summary>
-/// v0.7 auto perfect-dodge using the game's own perfect-dodge path.
+/// GBFR AutoDodge 1.0: automatic perfect dodge / perfect guard that runs the game's own code.
 ///
-/// The player's "receive hit" handler starts like this (game 2.1.1):
-///     if (dodgeComponent->IsInPerfectDodgeWindow())          // vtable +0x48
-///         if (perfect dodge allowed && !(hit.flags & undodgeable))
-///             hit.avoided = 1; dodgeComponent->OnPerfectDodgeSuccess(); ...; return 0;
-/// When an auto-dodge should happen, this mod makes IsInPerfectDodgeWindow() answer "yes" for
-/// that single call, so the game itself runs its real perfect dodge (all buffs, gauges, sigil
-/// effects, cooldowns and the undodgeable checks such as red grabs follow the game's rules).
-/// If the game accepts it, a dodge key press is sent so the character performs the dodge motion.
-/// If the game refuses (undodgeable attack, state that cannot perfect dodge), the hit lands normally
-/// and no cooldown is used.
+/// Dodge: the player's receive-hit handler first asks the dodge component whether it is inside
+/// the perfect-dodge window (vtable +0x48). For the character you control, when no invincibility
+/// or illusion is active, that one question is answered "yes", so the game runs its real perfect
+/// dodge (invincibility, gauges, sigils, undodgeable-attack rules); the dodge key is then pressed
+/// for the motion. Guard: the same idea on the perfect-guard check inside the guard handler.
 ///
-/// F9 = marker in the log, F10 = toggle auto-dodge.
+/// Keys: F10 cycles dodge / guard / off; ` tap = on/off, hold = dodge <-> guard;
+/// F9 hold = debug mode (log to autododge_log.txt), F9 tap while debugging = marker.
+/// Every game function is found by byte pattern at start-up; if the game changed, nothing is
+/// hooked and the on-screen badge says the mod is disabled.
 /// </summary>
 public sealed unsafe class Mod : IMod
 {
@@ -95,6 +93,7 @@ public sealed unsafe class Mod : IMod
     private double _cooldown = 2.0;
     private double _manualDodgeGrace = 0.6;
     private double _pressHold = 0.05;
+    private double _guardTapInterval = 0.1;
 
     // ---- hooks / layout ----------------------------------------------------------
     private ILogger? _logger;
@@ -115,7 +114,9 @@ public sealed unsafe class Mod : IMod
     private double _lastPerfectGuard = -100;
     private double _lastForcedGuard = -100;
     [ThreadStatic] private static nint t_noPerfectComp;
-    private const double PerfectGuardReuse = 0.1;
+    [ThreadStatic] private static bool t_ringForce;
+    private double _ringGuardChance = 40;
+    private double PerfectGuardReuse = 0.1;   // GuardReuse in the ini
     private IHook<AddStatusFn>? _addStatusHook;
     private ProcessHitFn? _hitImpl;
     private ReceiveHitFn? _receiveImpl;
@@ -187,6 +188,13 @@ public sealed unsafe class Mod : IMod
     private StreamWriter? _file;
     private readonly object _fileLock = new();
     private int _lines, _marker;
+    private volatile bool _debug;
+    private double _markerFlashUntil;
+    private bool _logOpened;
+    private string? _logPath, _startupInfo;
+    private volatile bool _ready;
+    private volatile string? _disabledReason;
+    private const string Version = "1.0.0";
     private static long s_base;
 
     public void Start(IModLoaderV1 loaderApi) => Init((IModLoader)loaderApi);
@@ -200,14 +208,14 @@ public sealed unsafe class Mod : IMod
         try
         {
             var dir = loader.GetDirectoryForModId(ModId);
-            _file = new StreamWriter(Path.Combine(dir, "autododge_log.txt"), append: false, new UTF8Encoding(false)) { AutoFlush = true };
-            Write($"# GBFR AutoDodge v0.27 log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            _logPath = Path.Combine(dir, "autododge_log.txt");
             LoadConfig(Path.Combine(dir, "autododge.ini"));
+            if (_overlay) new Thread(OverlayLoop) { IsBackground = true, Name = "AutoDodgeOverlay" }.Start();
 
             if (loader.GetController<Reloaded.Hooks.ReloadedII.Interfaces.IReloadedHooks>() is not { } controller ||
                 !controller.TryGetTarget(out var hooks))
             {
-                Log("reloaded.sharedlib.hooks is not available; mod disabled.");
+                Disable("找不到 Reloaded 的 hooks 函式庫");
                 return;
             }
             _hooks = hooks;
@@ -217,29 +225,25 @@ public sealed unsafe class Mod : IMod
             s_base = (long)baseAddr;
             if (!TryGetTextSection(baseAddr, out var text, out var textSize))
             {
-                Log("could not read .text section; mod disabled.");
+                Disable("讀不到遊戲程式碼");
                 return;
             }
             s_textStart = (long)text;
             s_textEnd = (long)text + textSize;
 
+            // Every game function is found by its byte pattern; if any is missing (game updated),
+            // nothing is hooked and the overlay says so instead of risking a crash.
             if (!TryLocateAddStatus(text, textSize, StatusUprightPlus, out var as1) ||
-                !TryLocateAddStatus(text, textSize, StatusReversedPlus, out var as2) || as1 != as2)
+                !TryLocateAddStatus(text, textSize, StatusReversedPlus, out var as2) || as1 != as2 ||
+                !TryFindCallTarget(text, textSize,
+                    new byte?[] { 0xE8, null, null, null, null, 0x66, 0x83, 0xBC, 0x24 }, out var hitFn) ||
+                !TryLocateReceiveHit(text, textSize, out var receiveFn) ||
+                _controlSlot == 0 || _statusListOff == 0)
             {
-                Log("AddStatus not found (game updated?). Mod disabled.");
+                Disable("遊戲版本不符（可能已更新）");
                 return;
             }
-            if (!TryFindCallTarget(text, textSize,
-                    new byte?[] { 0xE8, null, null, null, null, 0x66, 0x83, 0xBC, 0x24 }, out var hitFn))
-            {
-                Log("hit function not found (game updated?). Mod disabled.");
-                return;
-            }
-            if (!TryLocateReceiveHit(text, textSize, out var receiveFn))
-            {
-                Log("receive-hit handler not found (game updated?). Mod disabled.");
-                return;
-            }
+            bool guardOk = TryLocateGuard(text, textSize, out var guardFn, out var pgCheck);
 
             _addStatusImpl = AddStatusImpl;
             _addStatusHook = hooks.CreateHook(_addStatusImpl, (long)as1).Activate();
@@ -247,27 +251,71 @@ public sealed unsafe class Mod : IMod
             _hitHook = hooks.CreateHook(_hitImpl, (long)hitFn).Activate();
             _receiveImpl = ReceiveImpl;
             _receiveHook = hooks.CreateHook(_receiveImpl, (long)receiveFn).Activate();
-            if (TryLocateGuard(text, textSize, out var guardFn, out var pgCheck))
+            if (guardOk)
             {
                 _guardImpl = GuardImpl;
                 _guardHook = hooks.CreateHook(_guardImpl, (long)guardFn).Activate();
                 _pgCheckImpl = PerfectGuardCheckImpl;
                 _pgCheckHook = hooks.CreateHook(_pgCheckImpl, (long)pgCheck).Activate();
-                Write($"# guard=+0x{(long)guardFn - s_base:X} pgcheck=+0x{(long)pgCheck - s_base:X} pgok=+0x{(long)_pgSuccessFn - s_base:X} gate=[[a+0x{_gateOff1:X}]+0x{_gateOff2:X}]+0x150 comp=+0x{_guardCompOff:X}");
             }
-            else Write("# 找不到格擋函數，自動格擋無法使用");
+
+            _startupInfo =
+                $"# hit=+0x{(long)hitFn - s_base:X} receive=+0x{(long)receiveFn - s_base:X} AddStatus=+0x{(long)as1 - s_base:X} " +
+                $"comp=+0x{_dodgeCompOffset:X} slot=0x{_windowSlot:X} ctrl=0x{_controlSlot:X} statusList={_statusListOff}/+0x{_statusIdOff:X} actor={_actorOffset}\n" +
+                (guardOk
+                    ? $"# guard=+0x{(long)guardFn - s_base:X} pgcheck=+0x{(long)pgCheck - s_base:X} pgok=+0x{(long)_pgSuccessFn - s_base:X} gate=[[a+0x{_gateOff1:X}]+0x{_gateOff2:X}]+0x150 comp=+0x{_guardCompOff:X}"
+                    : "# 找不到格擋函數，自動格擋無法使用");
+            _ready = true;
 
             new Thread(KeyLoop) { IsBackground = true, Name = "AutoDodgeKeys" }.Start();
-            var info = $"hit=+0x{(long)hitFn - s_base:X} receive=+0x{(long)receiveFn - s_base:X} " +
-                       $"AddStatus=+0x{(long)as1 - s_base:X} comp=+0x{_dodgeCompOffset:X} slot=0x{_windowSlot:X} ctrl=0x{_controlSlot:X} statusList={_statusListOff}/+0x{_statusIdOff:X} actor={_actorOffset}";
-            Log($"ready. {info} dodgeKey={_dodgeKeyName} mode={ModeText()} (F10 切換模式, ` 點按開關／長按切換閃避格擋, F9 標記)");
-            if (_overlay) new Thread(OverlayLoop) { IsBackground = true, Name = "AutoDodgeOverlay" }.Start();
-            Write($"# {info} dodgeKey={_dodgeKeyName}");
+            Log($"v{Version} ready. mode={ModeText()}  F10 切換模式／` 點按開關、長按切換閃避格擋／F9 長按調試模式、調試中點按標記");
+            if (_debug) SetDebug(true);
         }
         catch (Exception ex)
         {
+            Disable("初始化失敗");
             Log($"init failed: {ex}");
         }
+    }
+
+    private void Disable(string reason)
+    {
+        _disabledReason = reason;
+        _mode = (int)AutoMode.Off;
+        _overlayDirty = true;
+        Log($"已停用：{reason}");
+    }
+
+    // ---- debug log -------------------------------------------------------------
+    // Nothing is recorded unless debug mode is on (hold F9, or Debug=true in the ini).
+
+    private void SetDebug(bool on)
+    {
+        lock (_fileLock)
+        {
+            if (on && _file == null && _logPath != null)
+            {
+                try
+                {
+                    _file = new StreamWriter(_logPath, append: _logOpened, new UTF8Encoding(false)) { AutoFlush = true };
+                    if (!_logOpened)
+                    {
+                        _file.WriteLine($"{Now,9:0.000} # GBFR AutoDodge v{Version} log  {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+                        if (_startupInfo != null) foreach (var l in _startupInfo.Split('\n')) _file.WriteLine($"{Now,9:0.000} {l}");
+                    }
+                    _logOpened = true;
+                }
+                catch { _file = null; }
+            }
+            if (on) _debug = true;
+        }
+        Write($"======== 調試模式 {(on ? "開始" : "結束")} ========");
+        if (!on)
+        {
+            lock (_fileLock) { _debug = false; _file?.Dispose(); _file = null; }
+        }
+        Log($"調試模式 {(on ? "開啟（記錄寫入 autododge_log.txt）" : "關閉")}");
+        _overlayDirty = true;
     }
 
     // ---- hooks -------------------------------------------------------------
@@ -351,7 +399,7 @@ public sealed unsafe class Mod : IMod
         if (reason == "INTERVENE" && CannotAct(st)) reason = "cannot-act";
         ScanInvincible(self);
         if (reason == "INTERVENE" && InvincibleNow(out var inv)) reason = inv == StatusIllusion ? "illusion" : "invincible-status";
-        if (reason != "INTERVENE" && now - _lastManualGuard < 1.0)
+        if (_debug && reason != "INTERVENE" && now - _lastManualGuard < 1.0)
         {
             ulong gf = 0;
             try { gf = *(ulong*)(hit + 0xE8); } catch { }
@@ -457,7 +505,7 @@ public sealed unsafe class Mod : IMod
                     if (id != StatusInvincible && id != StatusIllusion) continue;
                     float dur = *(float*)(st + StatusDurationOffset);
                     _invSeenNow.Add(st);
-                    if (_invDumps < 250 && (!_invDumpAt.TryGetValue(st, out var lastDump) || now - lastDump >= 1.0))
+                    if (_debug && _invDumps < 250 && (!_invDumpAt.TryGetValue(st, out var lastDump) || now - lastDump >= 1.0))
                     {
                         _invDumpAt[st] = now;
                         _invDumps++;
@@ -514,27 +562,6 @@ public sealed unsafe class Mod : IMod
 
     private readonly HashSet<nint> _dumpedStatusObjs = new();
 
-    // v0.17: diagnostic only. The list also seems to hold statuses that have already ended,
-    // so finding id 6/9 there no longer blocks auto-dodge; the object is dumped to the log
-    // so the "still active" field can be found.
-    private void DumpListedStatus(nint self, string where)
-    {
-        if (!HasActiveStatus(self, out var id, out var obj)) return;
-        if (_dumpedStatusObjs.Count >= 60 || !_dumpedStatusObjs.Add(obj)) return;
-        var sb = new StringBuilder();
-        try
-        {
-            for (int o = 0; o < 0x80; o += 4)
-            {
-                int iv = *(int*)(obj + o);
-                float fv = *(float*)(obj + o);
-                sb.Append(o == 0x50 ? "[" : " ").Append($"{o:X2}:");
-                sb.Append(fv != 0 && Math.Abs(fv) > 1e-4 && Math.Abs(fv) < 1e7 && (iv & 0x7F800000) != 0 ? fv.ToString("0.###") : iv.ToString("X"));
-            }
-        }
-        catch { }
-        Write($"SLIST {where} 狀態列表裡有 id={id} obj=0x{obj:X} 距離上次記到的無敵 {Now - _lastInvGrant:0.0}s :{sb}");
-    }
     private double _lastInvGrant = -1000;
 
     private bool HasActiveStatus(nint self, out int which) => HasActiveStatus(self, out which, out _);
@@ -566,7 +593,7 @@ public sealed unsafe class Mod : IMod
     private readonly byte[] _hitSnap = new byte[0x170];
     private void DumpHit(nint hit, string tag)
     {
-        if (_hitDumps >= 150 || hit == 0) return;
+        if (!_debug || _hitDumps >= 150 || hit == 0) return;
         _hitDumps++;
         var sb = new StringBuilder();
         try
@@ -624,26 +651,39 @@ public sealed unsafe class Mod : IMod
             return _receiveHook!.OriginalFunction(self, hit, a3, a4);
         }
 
-        try { if (_hitDumps < 150) fixed (byte* dst = _hitSnap) Buffer.MemoryCopy((void*)hit, dst, 0x170, 0x170); } catch { }
+        try { if (_debug && _hitDumps < 150) fixed (byte* dst = _hitSnap) Buffer.MemoryCopy((void*)hit, dst, 0x170, 0x170); } catch { }
+        bool ringForce = false;
         if (IsLuciferSkyStarRing(hit))
         {
-            // Its max-HP-down lands even through a real perfect guard; a forced one would erase it.
-            // A guard-key press the mod made just before would hand the ring a perfect-guard
-            // window the player never earned (the laser before it already used theirs).
-            // Only a guard press of the player's own may earn a perfect guard on the ring: with a
-            // widened perfect-guard window even a press the mod made 0.5 s earlier still counts.
+            // Lucifer's Sky Star ring arrives together with a laser; one guard press only covers one
+            // of them, so auto-guard leaves the ring to land except for a set share of the time
+            // (RingGuardChance, default 40%), when it is perfect-guarded like a skilled double tap.
+            // A press of the player's own is always left to the game's own rules.
             bool modPress = _lastGuardPress > _lastManualGuard;
-            Write($"GRING 路西法天星的圓圈：不強制精準格擋，照遊戲規則處理{(modPress ? $"（最近一次 R 是 mod 在 {now - _lastGuardPress:0.00}s 前補按的，這次判定不給精準）" : "（最近一次 R 是你自己按的，照遊戲判定）")}");
-            if (!modPress) return _receiveHook!.OriginalFunction(self, hit, a3, a4);
-            t_noPerfectComp = self + _actorOffset + _guardCompOff;
-            try { return _receiveHook!.OriginalFunction(self, hit, a3, a4); }
-            finally { t_noPerfectComp = 0; }
+            if (!modPress)
+            {
+                Write("GRING 路西法天星的圓圈：最近一次 R 是你自己按的，照遊戲判定");
+                return _receiveHook!.OriginalFunction(self, hit, a3, a4);
+            }
+            if (Random.Shared.NextDouble() * 100 < _ringGuardChance)
+            {
+                ringForce = true;
+                Write($"GRING 路西法天星的圓圈：抽中 {_ringGuardChance:0}% ，這次強制精準格擋");
+            }
+            else
+            {
+                Write($"GRING 路西法天星的圓圈：沒抽中（{100 - _ringGuardChance:0}%），照常打中你");
+                t_noPerfectComp = self + _actorOffset + _guardCompOff;
+                try { return _receiveHook!.OriginalFunction(self, hit, a3, a4); }
+                finally { t_noPerfectComp = 0; }
+            }
         }
         t_guardActor = self + _actorOffset;
+        t_ringForce = ringForce;
         t_guardReached = false; t_guardForced = false; t_windowUsed = false; t_gateOrig = -1; t_checkOrig = -1;
         nint result;
         try { result = _receiveHook!.OriginalFunction(self, hit, a3, a4); }
-        finally { t_guardActor = 0; t_gateObj = 0; }
+        finally { t_guardActor = 0; t_gateObj = 0; t_ringForce = false; }
 
         byte ea = 0;
         try { ea = *(byte*)(hit + 0xEA); } catch { }
@@ -652,7 +692,7 @@ public sealed unsafe class Mod : IMod
             _guardCooldownUntil = now + _guardCooldown;
             bool already = t_checkOrig == 1;
             // multi-hit attacks: every hit is guarded, but the key is pressed at most once per 0.1 s
-            bool press = !already && now - _lastGuardPress > 0.1;
+            bool press = !already && now - _lastGuardPress > _guardTapInterval;
             // The key press is delayed by the reuse window: pressed at once it opened a fresh
             // perfect-guard window that turned the next hit (Lucifer's ring) into a second
             // perfect guard a player would never get.
@@ -663,7 +703,7 @@ public sealed unsafe class Mod : IMod
         else if (t_windowUsed)
         {
             DumpHit(hit, "GUSED");
-            Write($"GUSED 0.1 秒內剛精準格擋過，這一下不再強制（跟手動一樣），照常受擊  (hitflags=0x{flags:X})");
+            Write($"GUSED {PerfectGuardReuse:0.##} 秒內剛精準格擋過，這一下不再強制（跟手動一樣），照常受擊  (hitflags=0x{flags:X})");
         }
         else if (!t_guardReached)
             Write($"GMISS 這次攻擊沒有進入格擋判定，照常受擊  (hitflags=0x{flags:X} ea=0x{ea:X} ret=0x{result:X})");
@@ -702,7 +742,7 @@ public sealed unsafe class Mod : IMod
         {
             // A perfect guard uses up the guard window: a second hit right after it (Lucifer's
             // laser + ring arrive together) cannot be perfect-guarded in real play either.
-            if (Now - _lastPerfectGuard < PerfectGuardReuse)
+            if (Now - _lastPerfectGuard < PerfectGuardReuse && !t_ringForce)
             {
                 t_windowUsed = true;
                 return r;
@@ -842,12 +882,12 @@ public sealed unsafe class Mod : IMod
             }
             if (player && statusId == StatusStun && duration > 0 && duration < 1000)
                 _stunUntil = Math.Max(_stunUntil, Now + duration);
-            if (player && Now - _lastManualGuard < 1.0 && _guardTraces < 60)
+            if (_debug && player && Now - _lastManualGuard < 1.0 && _guardTraces < 60)
             {
                 _guardTraces++;
                 Write($"GSTAT id={statusId} dur={duration:0.##} hit={(t_inHit ? 1 : 0)} recv={(t_inReceive ? 1 : 0)} {StackScan()}");
             }
-            if (player && _traces < 40 && (statusId == StatusStun || statusId == 2 || statusId == 1016 || statusId == 1017))
+            if (_debug && player && _traces < 40 && (statusId == StatusStun || statusId == 2 || statusId == 1016 || statusId == 1017))
             {
                 _traces++;
                 Write($"TRACE id={statusId} hit={(t_inHit ? 1 : 0)} recv={(t_inReceive ? 1 : 0)} {StackScan()}");
@@ -944,14 +984,15 @@ public sealed unsafe class Mod : IMod
     private string ModeText() => Mode switch
     {
         AutoMode.Dodge => "自動閃避",
-        AutoMode.Guard => "自動格擋（測試版）",
+        AutoMode.Guard => "自動格擋",
         _ => "自動：關閉",
     };
 
     private void KeyLoop()
     {
         const int VK_F9 = 0x78, VK_F10 = 0x79, VK_BACKTICK = 0xC0;
-        bool f9 = false, f10 = false, bt = false, btLongDone = false;
+        bool f9 = false, f10 = false, bt = false, btLongDone = false, f9LongDone = false;
+        double f9DownAt = 0;
         double btDownAt = 0;
         while (true)
         {
@@ -966,17 +1007,27 @@ public sealed unsafe class Mod : IMod
             }
             _guardDown = g;
 
+            // F9: hold 0.6 s = debug mode on/off; tap while debugging = marker in the log
             bool n9 = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
-            if (n9 && !f9)
+            if (n9 && !f9) { f9DownAt = now; f9LongDone = false; }
+            if (n9 && !f9LongDone && now - f9DownAt >= 0.6)
+            {
+                f9LongDone = true;
+                SetDebug(!_debug);
+            }
+            if (!n9 && f9 && !f9LongDone && _debug)
             {
                 _marker++;
                 Write($"======== 標記 {_marker} ========");
                 Log($"標記 {_marker}");
+                _markerFlashUntil = Now + 0.8;
+                _overlayDirty = true;
             }
+            if (_markerFlashUntil > 0 && now > _markerFlashUntil) { _markerFlashUntil = 0; _overlayDirty = true; }
             f9 = n9;
 
             bool n10 = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
-            if (n10 && !f10)
+            if (n10 && !f10 && _ready)
             {
                 _mode = (_mode + 1) % 3;
                 Write($"======== 模式：{ModeText()} ========");
@@ -987,6 +1038,7 @@ public sealed unsafe class Mod : IMod
 
             // ` key: tap = off / back on (last mode), hold 0.4 s = switch dodge <-> guard (and turn on)
             bool nbt = (GetAsyncKeyState(VK_BACKTICK) & 0x8000) != 0;
+            if (!_ready) nbt = false;
             if (nbt && !bt) { btDownAt = now; btLongDone = false; }
             if (nbt && !btLongDone && now - btDownAt >= 0.4)
             {
@@ -1076,6 +1128,18 @@ public sealed unsafe class Mod : IMod
 
     private static uint Rgb(int r, int g, int b) => (uint)(r | (g << 8) | (b << 16));
 
+    [StructLayout(LayoutKind.Sequential)] private struct SIZE { public int cx, cy; }
+    [DllImport("gdi32.dll")] private static extern bool RoundRect(nint hdc, int l, int t, int r, int b, int w, int h);
+    [DllImport("gdi32.dll")] private static extern bool Ellipse(nint hdc, int l, int t, int r, int b);
+    [DllImport("gdi32.dll")] private static extern nint CreatePen(int style, int width, uint color);
+    [DllImport("gdi32.dll")] private static extern bool DeleteObject(nint obj);
+    [DllImport("gdi32.dll", CharSet = CharSet.Unicode)] private static extern bool GetTextExtentPoint32W(nint hdc, string s, int len, out SIZE size);
+
+    private nint _fontSmall;
+    private const int OverlayW = 560, OverlayH = 44;
+
+    // One badge style for every state: dark rounded pill, coloured status dot, label.
+    // A second, red pill marks debug mode (and flashes the marker number when F9 is tapped).
     private nint OverlayWndProc(nint hwnd, uint msg, nint wParam, nint lParam)
     {
         if (msg == 0x000F) // WM_PAINT
@@ -1084,31 +1148,71 @@ public sealed unsafe class Mod : IMod
             GetClientRect(hwnd, out var rc);
             FillRect(hdc, ref rc, _keyBrush);
             SetBkMode(hdc, 1);
-            SelectObject(hdc, _font);
-            var (text, color) = Mode switch
+
+            string label; uint accent; uint textColor = Rgb(236, 239, 244); bool hollow = false;
+            if (_disabledReason != null) { label = $"已停用：{_disabledReason}"; accent = Rgb(235, 80, 80); }
+            else switch (Mode)
             {
-                AutoMode.Dodge => ("◆ 自動閃避", Rgb(80, 220, 255)),
-                AutoMode.Guard => ("■ 自動格擋", Rgb(255, 170, 40)),
-                _ => ("○ 自動：關閉", Rgb(170, 170, 170)),
-            };
-            // dark outline so the text stays readable on bright scenes
-            SetTextColor(hdc, Rgb(10, 10, 10));
-            for (int dx = -2; dx <= 2; dx += 2)
-                for (int dy = -2; dy <= 2; dy += 2)
-                {
-                    if (dx == 0 && dy == 0) continue;
-                    var r2 = new RECT { left = rc.left + 6 + dx, top = rc.top + 4 + dy, right = rc.right, bottom = rc.bottom };
-                    DrawTextW(hdc, text, -1, ref r2, 0x0020 | 0x0100);
-                }
-            SetTextColor(hdc, color);
-            var r1 = new RECT { left = rc.left + 6, top = rc.top + 4, right = rc.right, bottom = rc.bottom };
-            DrawTextW(hdc, text, -1, ref r1, 0x0020 | 0x0100);
+                case AutoMode.Dodge: label = "自動閃避"; accent = Rgb(72, 200, 255); break;
+                case AutoMode.Guard: label = "自動格擋"; accent = Rgb(255, 176, 56); break;
+                default: label = "自動 關閉"; accent = Rgb(130, 136, 148); textColor = Rgb(160, 166, 178); hollow = true; break;
+            }
+
+            const int top = 4, h = 34, padX = 14, dot = 10, gap = 9;
+            SelectObject(hdc, _font);
+            GetTextExtentPoint32W(hdc, label, label.Length, out var ts);
+            int w = padX + dot + gap + ts.cx + padX;
+
+            var bg = CreateSolidBrush(Rgb(20, 22, 28));
+            var border = CreatePen(0, 1, Darken(accent));
+            var oldB = SelectObject(hdc, bg);
+            var oldP = SelectObject(hdc, border);
+            RoundRect(hdc, 0, top, w, top + h, h, h);
+
+            var dotBrush = CreateSolidBrush(hollow ? Rgb(20, 22, 28) : accent);
+            var dotPen = CreatePen(0, 2, accent);
+            SelectObject(hdc, dotBrush);
+            SelectObject(hdc, dotPen);
+            int dy = top + (h - dot) / 2;
+            Ellipse(hdc, padX, dy, padX + dot, dy + dot);
+
+            SetTextColor(hdc, textColor);
+            var tr = new RECT { left = padX + dot + gap, top = top, right = w, bottom = top + h };
+            DrawTextW(hdc, label, -1, ref tr, 0x0020 | 0x0004 | 0x0100); // SINGLELINE | VCENTER | NOCLIP
+
+            if (_debug)
+            {
+                bool flash = _markerFlashUntil > Now;
+                string tag = flash ? $"DEBUG  標記 {_marker}" : "DEBUG";
+                SelectObject(hdc, _fontSmall);
+                GetTextExtentPoint32W(hdc, tag, tag.Length, out var ds);
+                int x0 = w + 8, dh = 24, dt = top + (h - dh) / 2, dw = ds.cx + 20;
+                var dbg = CreateSolidBrush(flash ? Rgb(235, 70, 90) : Rgb(150, 36, 52));
+                var dbgPen = CreatePen(0, 1, Rgb(235, 90, 105));
+                SelectObject(hdc, dbg);
+                SelectObject(hdc, dbgPen);
+                RoundRect(hdc, x0, dt, x0 + dw, dt + dh, dh, dh);
+                SetTextColor(hdc, Rgb(255, 240, 242));
+                var dr = new RECT { left = x0, top = dt, right = x0 + dw, bottom = dt + dh };
+                DrawTextW(hdc, tag, -1, ref dr, 0x0020 | 0x0004 | 0x0001 | 0x0100); // + CENTER
+                SelectObject(hdc, oldB);
+                SelectObject(hdc, oldP);
+                DeleteObject(dbg);
+                DeleteObject(dbgPen);
+            }
+
+            SelectObject(hdc, oldB);
+            SelectObject(hdc, oldP);
+            DeleteObject(bg); DeleteObject(border); DeleteObject(dotBrush); DeleteObject(dotPen);
             EndPaint(hwnd, ref ps);
             return 0;
         }
         if (msg == 0x0014) return 1; // WM_ERASEBKGND
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
+
+    private static uint Darken(uint c) =>
+        Rgb((int)(c & 0xFF) * 3 / 5, (int)((c >> 8) & 0xFF) * 3 / 5, (int)((c >> 16) & 0xFF) * 3 / 5);
 
     private static nint FindGameWindow()
     {
@@ -1124,7 +1228,8 @@ public sealed unsafe class Mod : IMod
         {
             _wndProc = OverlayWndProc;
             _keyBrush = CreateSolidBrush(KeyColor);
-            _font = CreateFontW(-26, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 3 /*NONANTIALIASED*/, 0, "Microsoft JhengHei");
+            _font = CreateFontW(-19, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4 /*ANTIALIASED*/, 0, "Microsoft JhengHei UI");
+            _fontSmall = CreateFontW(-13, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 4 /*ANTIALIASED*/, 0, "Segoe UI");
             var wc = new WNDCLASSEXW
             {
                 cbSize = (uint)Marshal.SizeOf<WNDCLASSEXW>(),
@@ -1135,9 +1240,9 @@ public sealed unsafe class Mod : IMod
             RegisterClassExW(ref wc);
             const uint exStyle = 0x00080000 /*LAYERED*/ | 0x00000020 /*TRANSPARENT*/ | 0x00000008 /*TOPMOST*/
                                  | 0x00000080 /*TOOLWINDOW*/ | 0x08000000 /*NOACTIVATE*/;
-            nint hwnd = CreateWindowExW(exStyle, "GBFRAutoDodgeOverlay", "", 0x80000000 /*POPUP*/, 0, 0, 420, 44, 0, 0, wc.hInstance, 0);
+            nint hwnd = CreateWindowExW(exStyle, "GBFRAutoDodgeOverlay", "", 0x80000000 /*POPUP*/, 0, 0, OverlayW, OverlayH, 0, 0, wc.hInstance, 0);
             if (hwnd == 0) { Write("# overlay: 無法建立視窗"); return; }
-            SetLayeredWindowAttributes(hwnd, KeyColor, 255, 0x1 /*COLORKEY*/);
+            SetLayeredWindowAttributes(hwnd, KeyColor, 235, 0x1 | 0x2 /*COLORKEY | ALPHA*/);
             bool shown = false;
             int lastX = int.MinValue, lastY = int.MinValue;
             while (true)
@@ -1156,7 +1261,7 @@ public sealed unsafe class Mod : IMod
                     int x = pt.x + 16, y = pt.y + Math.Max(8, (cr.bottom - cr.top) / 40);
                     if (!shown || x != lastX || y != lastY)
                     {
-                        SetWindowPos(hwnd, -1 /*TOPMOST*/, x, y, 420, 44, 0x0010 /*NOACTIVATE*/ | 0x0040 /*SHOW*/);
+                        SetWindowPos(hwnd, -1 /*TOPMOST*/, x, y, OverlayW, OverlayH, 0x0010 /*NOACTIVATE*/ | 0x0040 /*SHOW*/);
                         lastX = x; lastY = y; shown = true;
                         _overlayDirty = true;
                     }
@@ -1194,19 +1299,30 @@ public sealed unsafe class Mod : IMod
         if (!File.Exists(path))
         {
             File.WriteAllText(path,
-                "; 自動精準閃避 設定\n" +
-                "; DodgeKey：遊戲裡的閃避鍵。可填 RButton LButton MButton XButton1 XButton2 Space Shift LShift Ctrl Alt Tab，或單一英文字母/數字\n" +
+                "; 自動精準閃避／格擋 設定（修改後重新啟動遊戲生效）\n" +
+                "\n" +
+                "; 遊戲裡的閃避鍵與格擋鍵。可填 RButton LButton MButton XButton1 XButton2 Space Shift LShift Ctrl Alt Tab，或單一英文字母/數字\n" +
                 "DodgeKey=Shift\n" +
-                "; GuardKey：遊戲裡的格擋鍵\n" +
                 "GuardKey=R\n" +
-                "; Mode：啟動時的模式 dodge / guard / off（遊戲中按 F10 依序切換）\n" +
+                "\n" +
+                "; 啟動時的模式：dodge（自動閃避）/ guard（自動格擋）/ off（關閉）\n" +
                 "Mode=dodge\n" +
-                "; Overlay：遊戲畫面左上角顯示目前模式（只有你看得到）\n" +
+                "; 遊戲畫面左上角顯示目前模式（只有你看得到）\n" +
                 "Overlay=true\n" +
-                "; 成功精準閃避後的冷卻秒數\n" +
+                "\n" +
+                "; 自動閃避成功後的冷卻秒數\n" +
                 "Cooldown=2\n" +
-                "; 成功精準格擋後的冷卻秒數（格擋沒有無敵時間，預設 0）\n" +
-                "GuardCooldown=0\n", new UTF8Encoding(false));
+                "; 自動格擋成功後的冷卻秒數（格擋沒有無敵時間，預設 0）\n" +
+                "GuardCooldown=0\n" +
+                "; 精準格擋後幾秒內不再強制下一次精準格擋\n" +
+                "GuardReuse=0.1\n" +
+                "; 連段時補按格擋鍵的最短間隔（秒）\n" +
+                "GuardTapInterval=0.1\n" +
+                "; 路西法天星的圓圈被自動精準格擋掉的機率（%），其餘照常打中你\n" +
+                "RingGuardChance=40\n" +
+                "\n" +
+                "; 啟動時就開啟調試模式（記錄寫入 autododge_log.txt）。遊戲中長按 F9 也可切換\n" +
+                "Debug=false\n", new UTF8Encoding(false));
         }
         foreach (var raw in File.ReadAllLines(path))
         {
@@ -1230,6 +1346,10 @@ public sealed unsafe class Mod : IMod
                     else if (v.Length == 1 && char.IsLetterOrDigit(v[0])) { _guardVk = char.ToUpperInvariant(v[0]); _guardKeyName = v.ToUpperInvariant(); }
                     break;
                 case "cooldown": if (double.TryParse(v, out var c) && c >= 0) _cooldown = c; break;
+                case "guardreuse": if (double.TryParse(v, out var gr) && gr >= 0 && gr <= 1) PerfectGuardReuse = gr; break;
+                case "guardtapinterval": if (double.TryParse(v, out var gt) && gt >= 0.02 && gt <= 1) _guardTapInterval = gt; break;
+                case "debug": _debug = v.Equals("true", StringComparison.OrdinalIgnoreCase) || v == "1"; break;
+                case "ringguardchance": if (double.TryParse(v, out var rc) && rc >= 0 && rc <= 100) _ringGuardChance = rc; break;
                 case "guardcooldown": if (double.TryParse(v, out var gc) && gc >= 0) _guardCooldown = gc; break;
             }
         }
@@ -1257,6 +1377,7 @@ public sealed unsafe class Mod : IMod
 
     private void Write(string line)
     {
+        if (!_debug) return;
         lock (_fileLock)
         {
             if (_file == null || _lines >= MaxLines) return;
