@@ -145,15 +145,10 @@ public sealed unsafe class Mod : IMod
     [ThreadStatic] private static bool t_inHit;
     [ThreadStatic] private static bool t_inReceive;
     [ThreadStatic] private static bool t_receiveSeen;
-    // 1.0.1: damage record of the hit being processed (outer hit function's 2nd argument;
-    // damage int at +0xD0, attack rate float at +0xD4, same layout gbfr-logs reads).
-    [ThreadStatic] private static int t_hitDamage;
-    [ThreadStatic] private static float t_hitRate;
-    [ThreadStatic] private static bool t_hitDamageRead;
-    // Only trusted once a hit has been seen with a positive value before the original runs,
-    // so if the field were filled later the filter simply never turns on.
-    private volatile bool _damageFieldLive, _rateFieldLive;
-    private int _dmgLogs;
+    // 1.0.1: the receive-hit record carries the attack's damage as an int at +0xD4
+    // (scales with the attack's multiplier at +0xE0); attacks with no damage carry 0.
+    private const int HitDamageOffset = 0xD4;
+    private int _zeroDumps;
     private double _cooldownUntil;
     private double _lastManualDodge = -100;
     private double _lastInjection = -100;
@@ -338,19 +333,7 @@ public sealed unsafe class Mod : IMod
         if (!local) return _hitHook!.OriginalFunction(a1, a2, a3, a4);
         ScanInvincible(_localActor - _actorOffset);
         bool outer = !t_inHit;
-        if (outer)
-        {
-            t_inHit = true; t_receiveSeen = false; t_hitDamageRead = false;
-            try
-            {
-                t_hitDamage = *(int*)(a2 + 0xD0);
-                t_hitRate = *(float*)(a2 + 0xD4);
-                t_hitDamageRead = true;
-                if (t_hitDamage > 0) _damageFieldLive = true;
-                if (t_hitRate > 0) _rateFieldLive = true;
-            }
-            catch { }
-        }
+        if (outer) { t_inHit = true; t_receiveSeen = false; }
         try { return _hitHook!.OriginalFunction(a1, a2, a3, a4); }
         finally
         {
@@ -414,15 +397,24 @@ public sealed unsafe class Mod : IMod
     private nint ReceiveLocal(nint self, nint hit, nint a3, nint a4)
     {
         var now = Now;
-        if (Mode != AutoMode.Off && IsZeroDamageHit())
+        if (_debug)
         {
-            Write($"ZERO 沒有傷害的攻擊（震波、純判定），不閃避也不格擋  (dmg={t_hitDamage} rate={t_hitRate:0.###})");
-            return _receiveHook!.OriginalFunction(self, hit, a3, a4);
+            try
+            {
+                Write($"RECV 傷害={*(int*)(hit + HitDamageOffset)} 倍率={*(float*)(hit + 0xE0):0.##} 威力={*(float*)(hit + 0xF4):0.##} 類型=0x{*(uint*)(hit + 0xC4):X}");
+            }
+            catch { }
         }
-        if (_debug && t_inHit && t_hitDamageRead && _dmgLogs < 300)
+        if (Mode != AutoMode.Off && IsZeroDamageHit(hit))
         {
-            _dmgLogs++;
-            Write($"DMG  受擊前傷害值 dmg={t_hitDamage} rate={t_hitRate:0.###}");
+            if (_debug && _zeroDumps < 20)
+            {
+                _zeroDumps++;
+                try { if (_hitDumps < 150) fixed (byte* dst = _hitSnap) Buffer.MemoryCopy((void*)hit, dst, 0x170, 0x170); } catch { }
+                DumpHit(hit, "ZERO");
+            }
+            Write("ZERO 沒有傷害的攻擊（震波、減速區等），不閃避也不格擋");
+            return _receiveHook!.OriginalFunction(self, hit, a3, a4);
         }
         if (Mode == AutoMode.Guard && _guardHook != null)
             return ReceiveGuard(self, hit, a3, a4, now);
@@ -885,16 +877,11 @@ public sealed unsafe class Mod : IMod
         return "INTERVENE";
     }
 
-    // A hit with no real damage: both damage and attack rate are 0 (whichever of the two
-    // fields is known to be filled in before the hit is processed).
-    private bool IsZeroDamageHit()
+    private bool IsZeroDamageHit(nint hit)
     {
-        if (!_skipZeroDamage || !t_inHit || !t_hitDamageRead) return false;
-        bool dmgLive = _damageFieldLive, rateLive = _rateFieldLive;
-        if (!dmgLive && !rateLive) return false;
-        if (dmgLive && t_hitDamage > 0) return false;
-        if (rateLive && t_hitRate > 0) return false;
-        return true;
+        if (!_skipZeroDamage || hit == 0) return false;
+        try { return *(int*)(hit + HitDamageOffset) <= 0; }
+        catch { return false; }
     }
 
     private static string ReasonText(string r) => r switch
@@ -1422,14 +1409,23 @@ public sealed unsafe class Mod : IMod
         return type;
     }
 
+    private string? _lastLine;
+    private double _lastLineTime;
+    private int _repeat;
+
     private void Write(string line)
     {
         if (!_debug) return;
         lock (_fileLock)
         {
             if (_file == null || _lines >= MaxLines) return;
+            double t = Now;
+            // 1.0.1: identical lines in a burst (multi-hit fields hit every frame) are folded into one
+            if (line == _lastLine && t - _lastLineTime < 1.0) { _repeat++; _lastLineTime = t; return; }
+            if (_repeat > 0) { _file.WriteLine($"{_lastLineTime,9:0.000}   ↑ 同一行再重複 {_repeat} 次"); _repeat = 0; }
+            _lastLine = line; _lastLineTime = t;
             _lines++;
-            _file.WriteLine($"{Now,9:0.000} {line}");
+            _file.WriteLine($"{t,9:0.000} {line}");
             if (_lines == MaxLines) _file.WriteLine("# log limit reached");
         }
     }
