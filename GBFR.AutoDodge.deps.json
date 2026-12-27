@@ -1,0 +1,23 @@
+{
+  "runtimeTarget": {
+    "name": ".NETCoreApp,Version=v8.0",
+    "signature": ""
+  },
+  "compilationOptions": {},
+  "targets": {
+    ".NETCoreApp,Version=v8.0": {
+      "GBFR.AutoDodge/1.0.0": {
+        "runtime": {
+          "GBFR.AutoDodge.dll": {}
+        }
+      }
+    }
+  },
+  "libraries": {
+    "GBFR.AutoDodge/1.0.0": {
+      "type": "project",
+      "serviceable": false,
+      "sha512": ""
+    }
+  }
+}
