@@ -116,6 +116,7 @@ public sealed unsafe class Mod : IMod
     [ThreadStatic] private static nint t_noPerfectComp;
     [ThreadStatic] private static bool t_ringForce;
     private double _ringGuardChance = 40;
+    private bool _skipZeroDamage = true;
     private double PerfectGuardReuse = 0.1;   // GuardReuse in the ini
     private IHook<AddStatusFn>? _addStatusHook;
     private ProcessHitFn? _hitImpl;
@@ -144,6 +145,15 @@ public sealed unsafe class Mod : IMod
     [ThreadStatic] private static bool t_inHit;
     [ThreadStatic] private static bool t_inReceive;
     [ThreadStatic] private static bool t_receiveSeen;
+    // 1.0.1: damage record of the hit being processed (outer hit function's 2nd argument;
+    // damage int at +0xD0, attack rate float at +0xD4, same layout gbfr-logs reads).
+    [ThreadStatic] private static int t_hitDamage;
+    [ThreadStatic] private static float t_hitRate;
+    [ThreadStatic] private static bool t_hitDamageRead;
+    // Only trusted once a hit has been seen with a positive value before the original runs,
+    // so if the field were filled later the filter simply never turns on.
+    private volatile bool _damageFieldLive, _rateFieldLive;
+    private int _dmgLogs;
     private double _cooldownUntil;
     private double _lastManualDodge = -100;
     private double _lastInjection = -100;
@@ -194,7 +204,7 @@ public sealed unsafe class Mod : IMod
     private string? _logPath, _startupInfo;
     private volatile bool _ready;
     private volatile string? _disabledReason;
-    private const string Version = "1.0.0";
+    private const string Version = "1.0.1";
     private static long s_base;
 
     public void Start(IModLoaderV1 loaderApi) => Init((IModLoader)loaderApi);
@@ -328,7 +338,19 @@ public sealed unsafe class Mod : IMod
         if (!local) return _hitHook!.OriginalFunction(a1, a2, a3, a4);
         ScanInvincible(_localActor - _actorOffset);
         bool outer = !t_inHit;
-        if (outer) { t_inHit = true; t_receiveSeen = false; }
+        if (outer)
+        {
+            t_inHit = true; t_receiveSeen = false; t_hitDamageRead = false;
+            try
+            {
+                t_hitDamage = *(int*)(a2 + 0xD0);
+                t_hitRate = *(float*)(a2 + 0xD4);
+                t_hitDamageRead = true;
+                if (t_hitDamage > 0) _damageFieldLive = true;
+                if (t_hitRate > 0) _rateFieldLive = true;
+            }
+            catch { }
+        }
         try { return _hitHook!.OriginalFunction(a1, a2, a3, a4); }
         finally
         {
@@ -392,6 +414,16 @@ public sealed unsafe class Mod : IMod
     private nint ReceiveLocal(nint self, nint hit, nint a3, nint a4)
     {
         var now = Now;
+        if (Mode != AutoMode.Off && IsZeroDamageHit())
+        {
+            Write($"ZERO 沒有傷害的攻擊（震波、純判定），不閃避也不格擋  (dmg={t_hitDamage} rate={t_hitRate:0.###})");
+            return _receiveHook!.OriginalFunction(self, hit, a3, a4);
+        }
+        if (_debug && t_inHit && t_hitDamageRead && _dmgLogs < 300)
+        {
+            _dmgLogs++;
+            Write($"DMG  受擊前傷害值 dmg={t_hitDamage} rate={t_hitRate:0.###}");
+        }
         if (Mode == AutoMode.Guard && _guardHook != null)
             return ReceiveGuard(self, hit, a3, a4, now);
         string reason = Decide(now);
@@ -851,6 +883,18 @@ public sealed unsafe class Mod : IMod
         if (now < _stunUntil) return "stunned";
         if (now < _cooldownUntil) return "cooldown";
         return "INTERVENE";
+    }
+
+    // A hit with no real damage: both damage and attack rate are 0 (whichever of the two
+    // fields is known to be filled in before the hit is processed).
+    private bool IsZeroDamageHit()
+    {
+        if (!_skipZeroDamage || !t_inHit || !t_hitDamageRead) return false;
+        bool dmgLive = _damageFieldLive, rateLive = _rateFieldLive;
+        if (!dmgLive && !rateLive) return false;
+        if (dmgLive && t_hitDamage > 0) return false;
+        if (rateLive && t_hitRate > 0) return false;
+        return true;
     }
 
     private static string ReasonText(string r) => r switch
@@ -1320,6 +1364,8 @@ public sealed unsafe class Mod : IMod
                 "GuardTapInterval=0.1\n" +
                 "; 路西法天星的圓圈被自動精準格擋掉的機率（%），其餘照常打中你\n" +
                 "RingGuardChance=40\n" +
+                "; 沒有傷害的攻擊（例如 BOSS 狂暴時的震波）不閃避也不格擋\n" +
+                "SkipZeroDamage=true\n" +
                 "\n" +
                 "; 啟動時就開啟調試模式（記錄寫入 autododge_log.txt）。遊戲中長按 F9 也可切換\n" +
                 "Debug=false\n", new UTF8Encoding(false));
@@ -1350,6 +1396,7 @@ public sealed unsafe class Mod : IMod
                 case "guardtapinterval": if (double.TryParse(v, out var gt) && gt >= 0.02 && gt <= 1) _guardTapInterval = gt; break;
                 case "debug": _debug = v.Equals("true", StringComparison.OrdinalIgnoreCase) || v == "1"; break;
                 case "ringguardchance": if (double.TryParse(v, out var rc) && rc >= 0 && rc <= 100) _ringGuardChance = rc; break;
+                case "skipzerodamage": _skipZeroDamage = !(v.Equals("false", StringComparison.OrdinalIgnoreCase) || v == "0"); break;
                 case "guardcooldown": if (double.TryParse(v, out var gc) && gc >= 0) _guardCooldown = gc; break;
             }
         }
