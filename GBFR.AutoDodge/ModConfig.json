@@ -2,7 +2,7 @@
   "ModId": "gbfr.autododge",
   "ModName": "自動精準閃避／格擋",
   "ModAuthor": "雁南 & Claude",
-  "ModVersion": "1.0.4",
+  "ModVersion": "1.0.5",
   "ModDescription": "受到攻擊的瞬間，讓遊戲自己判定為真正的精準閃避或精準格擋（無敵、量表、因子效果、不可閃避／不可格擋規則都照遊戲本身），並自動按下對應按鍵。只作用在你操控的角色，不影響隊友；任何來源的無敵、幻影期間不介入。F10 切換 自動閃避／自動格擋／關閉；` 點按開關、長按切換閃避與格擋；長按 F9 開關調試模式（記錄寫入 autododge_log.txt），調試中點按 F9 做標記。遊戲左上角顯示目前狀態（只有你看得到）。設定在 autododge.ini。",
   "ModDll": "GBFR.AutoDodge.dll",
   "ModIcon": "",

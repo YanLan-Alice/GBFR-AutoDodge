@@ -199,7 +199,7 @@ public sealed unsafe class Mod : IMod
     private string? _logPath, _startupInfo;
     private volatile bool _ready;
     private volatile string? _disabledReason;
-    private const string Version = "1.0.4";
+    private const string Version = "1.0.5";
     private static long s_base;
 
     public void Start(IModLoaderV1 loaderApi) => Init((IModLoader)loaderApi);
@@ -1234,10 +1234,13 @@ public sealed unsafe class Mod : IMod
     }
 
     // One panel: dark gradient, thin gold hairline, accent bar on the left in the state colour.
+    // 1.0.5: background and text are see-through so the game shows behind; the state colours stay solid
+    private const float PanelAlpha = 0.42f, TextAlpha = 0.8f;
+
     private static void DrawPanel(Canvas c, float x0, float y0, float x1, float y1, float s,
         (float r, float g, float b) accent, float accentAlpha)
     {
-        float rad = 4 * s, alpha = 0.86f;
+        float rad = 4 * s, alpha = PanelAlpha;
         int ix0 = Math.Max(0, (int)x0 - 1), ix1 = Math.Min(c.W, (int)x1 + 2), iy0 = Math.Max(0, (int)y0 - 1), iy1 = Math.Min(c.H, (int)y1 + 2);
         for (int y = iy0; y < iy1; y++)
         {
@@ -1252,7 +1255,7 @@ public sealed unsafe class Mod : IMod
                 c.Over(i, bg, cov * alpha);
                 // hairline border, 1 px (scaled), just inside the edge
                 float line = Clamp01(0.5f - Math.Abs(d + 0.5f * s) + 0.5f * s - 0.5f);
-                c.Over(i, Gold, line * 0.55f * cov);
+                c.Over(i, Gold, line * 0.3f * cov);
                 // accent bar
                 float bx0 = x0 + 4 * s, bx1 = bx0 + 2.5f * s, by0 = y0 + 6 * s, by1 = y1 - 6 * s;
                 float bd = RoundRectSd(x + 0.5f, y + 0.5f, bx0, by0, bx1, by1, 1.2f * s);
@@ -1277,7 +1280,7 @@ public sealed unsafe class Mod : IMod
 
     // Text: rendered white-on-black with grayscale antialiasing into a scratch DIB, then used as coverage.
     private static unsafe void DrawText(Canvas c, nint font, string text, int left, int top, int width, int height,
-        (float r, float g, float b) col, bool center)
+        (float r, float g, float b) col, bool center, float alpha = 1f)
     {
         nint screen = GetDC(0);
         nint dc = CreateCompatibleDC(screen);
@@ -1301,7 +1304,10 @@ public sealed unsafe class Mod : IMod
                 int cx = left + x; if (cx < 0 || cx >= c.W) continue;
                 uint v = p[y * width + x];
                 float a = Math.Max((v >> 16) & 0xFF, Math.Max((v >> 8) & 0xFF, v & 0xFF)) / 255f;
-                if (a > 0) c.Over(cy * c.W + cx, col, a);
+                if (a <= 0) continue;
+                // faint 1 px shadow down-right keeps the lighter text readable on bright scenery
+                if (cx + 1 < c.W && cy + 1 < c.H) c.Over((cy + 1) * c.W + cx + 1, (0f, 0f, 0f), a * 0.35f * alpha);
+                c.Over(cy * c.W + cx, col, a * alpha);
             }
         }
         SelectObject(dc, oldF);
@@ -1364,7 +1370,7 @@ public sealed unsafe class Mod : IMod
 
         DrawPanel(c, 0.5f, 0.5f, pw - 0.5f, ph + 0.5f, s, accent, off ? 0.45f : 1f);
         DrawDiamond(c, 18 * s, 1 + ph / 2f, 4.2f * s, accent, !off);
-        DrawText(c, _font, label, textX, 1, labelW + 4, ph, off ? TextOff : TextOn, false);
+        DrawText(c, _font, label, textX, 1, labelW + 4, ph, off ? TextOff : TextOn, false, TextAlpha);
 
         if (tag != null)
         {
@@ -1372,7 +1378,7 @@ public sealed unsafe class Mod : IMod
             float tx0 = pw + gap + 0.5f, th = ph * 0.72f, ty0 = 1 + (ph - th) / 2;
             var red = flash ? (236f, 86f, 100f) : (170f, 56f, 70f);
             DrawPanel(c, tx0, ty0, tx0 + tw - 1, ty0 + th, s, red, 1f);
-            DrawText(c, _fontSmall, tag, (int)tx0 + (int)(4 * s), (int)ty0, tw - (int)(4 * s), (int)MathF.Ceiling(th), (255, 236, 238), true);
+            DrawText(c, _fontSmall, tag, (int)tx0 + (int)(4 * s), (int)ty0, tw - (int)(4 * s), (int)MathF.Ceiling(th), (255, 236, 238), true, TextAlpha);
         }
 
         // push to the window (premultiplied BGRA)
