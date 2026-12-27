@@ -199,7 +199,7 @@ public sealed unsafe class Mod : IMod
     private string? _logPath, _startupInfo;
     private volatile bool _ready;
     private volatile string? _disabledReason;
-    private const string Version = "1.0.3";
+    private const string Version = "1.0.4";
     private static long s_base;
 
     public void Start(IModLoaderV1 loaderApi) => Init((IModLoader)loaderApi);
@@ -397,14 +397,6 @@ public sealed unsafe class Mod : IMod
     private nint ReceiveLocal(nint self, nint hit, nint a3, nint a4)
     {
         var now = Now;
-        if (_debug)
-        {
-            try
-            {
-                Write($"RECV 傷害={*(int*)(hit + HitDamageOffset)} 倍率={*(float*)(hit + 0xE0):0.##} 威力={*(float*)(hit + 0xF4):0.##} 類型=0x{*(uint*)(hit + 0xC4):X}");
-            }
-            catch { }
-        }
         if (Mode != AutoMode.Off && IsZeroDamageHit(hit))
         {
             if (_debug && _zeroDumps < 20)
@@ -413,8 +405,18 @@ public sealed unsafe class Mod : IMod
                 try { if (_hitDumps < 150) fixed (byte* dst = _hitSnap) Buffer.MemoryCopy((void*)hit, dst, 0x170, 0x170); } catch { }
                 DumpHit(hit, "ZERO");
             }
-            Write("ZERO 沒有傷害的攻擊（震波、減速區等），不閃避也不格擋");
+            string zinfo = "";
+            if (_debug) try { zinfo = $"類型=0x{*(uint*)(hit + 0xC4):X} 威力={*(float*)(hit + 0xF4):0.##}"; } catch { }
+            Write($"ZERO 沒有傷害的攻擊（震波、減速區等），不閃避也不格擋  ({zinfo})");
             return _receiveHook!.OriginalFunction(self, hit, a3, a4);
+        }
+        if (_debug)
+        {
+            try
+            {
+                Write($"RECV 傷害={*(int*)(hit + HitDamageOffset)} 倍率={*(float*)(hit + 0xE0):0.##} 威力={*(float*)(hit + 0xF4):0.##} 類型=0x{*(uint*)(hit + 0xC4):X}");
+            }
+            catch { }
         }
         if (Mode == AutoMode.Guard && _guardHook != null)
             return ReceiveGuard(self, hit, a3, a4, now);
@@ -1161,8 +1163,7 @@ public sealed unsafe class Mod : IMod
     [DllImport("gdi32.dll")] private static extern uint SetTextColor(nint hdc, uint color);
     [DllImport("kernel32.dll")] private static extern nint GetModuleHandleW(nint name);
 
-    private const uint KeyColor = 0x00010101;   // this colour is see-through
-    private nint _font, _keyBrush;
+    private nint _font;
 
     private static uint Rgb(int r, int g, int b) => (uint)(r | (g << 8) | (b << 16));
 
@@ -1173,84 +1174,241 @@ public sealed unsafe class Mod : IMod
     [DllImport("gdi32.dll")] private static extern bool DeleteObject(nint obj);
     [DllImport("gdi32.dll", CharSet = CharSet.Unicode)] private static extern bool GetTextExtentPoint32W(nint hdc, string s, int len, out SIZE size);
 
-    private nint _fontSmall;
-    private const int OverlayW = 560, OverlayH = 44;
+    // ---- 1.0.4 overlay: per-pixel-alpha badge, fixed size, drawn with its own antialiasing ----
 
-    // One badge style for every state: dark rounded pill, coloured status dot, label.
-    // A second, red pill marks debug mode (and flashes the marker number when F9 is tapped).
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BITMAPINFOHEADER
+    {
+        public uint biSize; public int biWidth, biHeight; public ushort biPlanes, biBitCount;
+        public uint biCompression, biSizeImage; public int biXPelsPerMeter, biYPelsPerMeter; public uint biClrUsed, biClrImportant;
+    }
+    [StructLayout(LayoutKind.Sequential)] private struct BLENDFUNCTION { public byte BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; }
+
+    [DllImport("gdi32.dll")] private static extern nint CreateCompatibleDC(nint hdc);
+    [DllImport("gdi32.dll")] private static extern bool DeleteDC(nint hdc);
+    [DllImport("gdi32.dll")] private static extern nint CreateDIBSection(nint hdc, ref BITMAPINFOHEADER bmi, uint usage, out nint bits, nint section, uint offset);
+    [DllImport("user32.dll")] private static extern nint GetDC(nint hwnd);
+    [DllImport("user32.dll")] private static extern int ReleaseDC(nint hwnd, nint hdc);
+    [DllImport("user32.dll")]
+    private static extern bool UpdateLayeredWindow(nint hwnd, nint hdcDst, ref POINT pptDst, ref SIZE psize, nint hdcSrc, ref POINT pptSrc, uint key, ref BLENDFUNCTION blend, uint flags);
+
+    private nint _fontSmall;
+    private int _fontScale10;      // font size the fonts were made for (x10), to recreate them on resolution change
+
+    // Palette (kept muted on purpose: the badge should sit quietly in a corner)
+    private static readonly (float r, float g, float b) PanelTop = (24, 30, 46), PanelBottom = (12, 15, 24);
+    private static readonly (float r, float g, float b) Gold = (186, 160, 106);
+    private static readonly (float r, float g, float b) TextOn = (238, 234, 222), TextOff = (140, 144, 154);
+
+    private static (float r, float g, float b) StateColor(AutoMode m, bool disabled) =>
+        disabled ? (222f, 84f, 84f) : m switch
+        {
+            AutoMode.Dodge => (96f, 196f, 240f),
+            AutoMode.Guard => (236f, 178f, 74f),
+            _ => (128f, 132f, 142f),
+        };
+
+    private sealed class Canvas
+    {
+        public readonly int W, H;
+        public readonly float[] R, G, B, A;   // premultiplied
+        public Canvas(int w, int h) { W = w; H = h; R = new float[w * h]; G = new float[w * h]; B = new float[w * h]; A = new float[w * h]; }
+        public void Over(int i, (float r, float g, float b) c, float a)
+        {
+            if (a <= 0) return;
+            if (a > 1) a = 1;
+            float k = 1 - a;
+            R[i] = c.r * a + R[i] * k; G[i] = c.g * a + G[i] * k; B[i] = c.b * a + B[i] * k; A[i] = a + A[i] * k;
+        }
+    }
+
+    private static float Clamp01(float v) => v < 0 ? 0 : v > 1 ? 1 : v;
+
+    // signed distance to a rounded rectangle (x0,y0)-(x1,y1), radius rad
+    private static float RoundRectSd(float px, float py, float x0, float y0, float x1, float y1, float rad)
+    {
+        float cx = (x0 + x1) / 2, cy = (y0 + y1) / 2, hx = (x1 - x0) / 2 - rad, hy = (y1 - y0) / 2 - rad;
+        float qx = Math.Abs(px - cx) - hx, qy = Math.Abs(py - cy) - hy;
+        float ox = Math.Max(qx, 0), oy = Math.Max(qy, 0);
+        return MathF.Sqrt(ox * ox + oy * oy) + Math.Min(Math.Max(qx, qy), 0) - rad;
+    }
+
+    // One panel: dark gradient, thin gold hairline, accent bar on the left in the state colour.
+    private static void DrawPanel(Canvas c, float x0, float y0, float x1, float y1, float s,
+        (float r, float g, float b) accent, float accentAlpha)
+    {
+        float rad = 4 * s, alpha = 0.86f;
+        int ix0 = Math.Max(0, (int)x0 - 1), ix1 = Math.Min(c.W, (int)x1 + 2), iy0 = Math.Max(0, (int)y0 - 1), iy1 = Math.Min(c.H, (int)y1 + 2);
+        for (int y = iy0; y < iy1; y++)
+        {
+            float t = Clamp01((y + 0.5f - y0) / (y1 - y0));
+            var bg = (PanelTop.r + (PanelBottom.r - PanelTop.r) * t, PanelTop.g + (PanelBottom.g - PanelTop.g) * t, PanelTop.b + (PanelBottom.b - PanelTop.b) * t);
+            for (int x = ix0; x < ix1; x++)
+            {
+                float d = RoundRectSd(x + 0.5f, y + 0.5f, x0, y0, x1, y1, rad);
+                float cov = Clamp01(0.5f - d);
+                if (cov <= 0) continue;
+                int i = y * c.W + x;
+                c.Over(i, bg, cov * alpha);
+                // hairline border, 1 px (scaled), just inside the edge
+                float line = Clamp01(0.5f - Math.Abs(d + 0.5f * s) + 0.5f * s - 0.5f);
+                c.Over(i, Gold, line * 0.55f * cov);
+                // accent bar
+                float bx0 = x0 + 4 * s, bx1 = bx0 + 2.5f * s, by0 = y0 + 6 * s, by1 = y1 - 6 * s;
+                float bd = RoundRectSd(x + 0.5f, y + 0.5f, bx0, by0, bx1, by1, 1.2f * s);
+                c.Over(i, accent, Clamp01(0.5f - bd) * accentAlpha);
+            }
+        }
+    }
+
+    // Small diamond marker (filled when active, outline only when off)
+    private static void DrawDiamond(Canvas c, float cx, float cy, float r, (float r, float g, float b) col, bool filled)
+    {
+        int x0 = Math.Max(0, (int)(cx - r - 2)), x1 = Math.Min(c.W, (int)(cx + r + 3));
+        int y0 = Math.Max(0, (int)(cy - r - 2)), y1 = Math.Min(c.H, (int)(cy + r + 3));
+        for (int y = y0; y < y1; y++)
+            for (int x = x0; x < x1; x++)
+            {
+                float d = (Math.Abs(x + 0.5f - cx) + Math.Abs(y + 0.5f - cy) - r) * 0.7071f;
+                float a = filled ? Clamp01(0.5f - d) : Clamp01(0.5f - Math.Abs(d + 0.6f) + 0.6f) ;
+                c.Over(y * c.W + x, col, a);
+            }
+    }
+
+    // Text: rendered white-on-black with grayscale antialiasing into a scratch DIB, then used as coverage.
+    private static unsafe void DrawText(Canvas c, nint font, string text, int left, int top, int width, int height,
+        (float r, float g, float b) col, bool center)
+    {
+        nint screen = GetDC(0);
+        nint dc = CreateCompatibleDC(screen);
+        ReleaseDC(0, screen);
+        var bi = new BITMAPINFOHEADER { biSize = (uint)sizeof(BITMAPINFOHEADER), biWidth = width, biHeight = -height, biPlanes = 1, biBitCount = 32 };
+        nint bmp = CreateDIBSection(dc, ref bi, 0, out var bits, 0, 0);
+        if (bmp == 0) { DeleteDC(dc); return; }
+        var oldBmp = SelectObject(dc, bmp);
+        new Span<uint>((void*)bits, width * height).Clear();
+        var oldF = SelectObject(dc, font);
+        SetBkMode(dc, 1);
+        SetTextColor(dc, Rgb(255, 255, 255));
+        var r = new RECT { left = 0, top = 0, right = width, bottom = height };
+        DrawTextW(dc, text, -1, ref r, 0x0020 | 0x0004 | 0x0100 | (center ? 0x0001u : 0u));
+        uint* p = (uint*)bits;
+        for (int y = 0; y < height; y++)
+        {
+            int cy = top + y; if (cy < 0 || cy >= c.H) continue;
+            for (int x = 0; x < width; x++)
+            {
+                int cx = left + x; if (cx < 0 || cx >= c.W) continue;
+                uint v = p[y * width + x];
+                float a = Math.Max((v >> 16) & 0xFF, Math.Max((v >> 8) & 0xFF, v & 0xFF)) / 255f;
+                if (a > 0) c.Over(cy * c.W + cx, col, a);
+            }
+        }
+        SelectObject(dc, oldF);
+        SelectObject(dc, oldBmp);
+        DeleteObject(bmp);
+        DeleteDC(dc);
+    }
+
+    private static int TextWidth(nint font, string text)
+    {
+        nint screen = GetDC(0);
+        nint dc = CreateCompatibleDC(screen);
+        ReleaseDC(0, screen);
+        var old = SelectObject(dc, font);
+        GetTextExtentPoint32W(dc, text, text.Length, out var sz);
+        SelectObject(dc, old);
+        DeleteDC(dc);
+        return sz.cx;
+    }
+
+    private void EnsureFonts(float s)
+    {
+        int key = (int)MathF.Round(s * 10);
+        if (key == _fontScale10 && _font != 0) return;
+        if (_font != 0) DeleteObject(_font);
+        if (_fontSmall != 0) DeleteObject(_fontSmall);
+        _font = CreateFontW(-(int)MathF.Round(16 * s), 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 4 /*ANTIALIASED*/, 0, "Microsoft JhengHei UI");
+        _fontSmall = CreateFontW(-(int)MathF.Round(12 * s), 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 4 /*ANTIALIASED*/, 0, "Microsoft JhengHei UI");
+        _fontScale10 = key;
+    }
+
+    private static readonly string[] ModeLabels = { "自動閃避", "自動格擋", "自動關閉" };
+
+    // Renders the badge and pushes it to the layered window at (x, y).
+    private unsafe void RenderOverlay(nint hwnd, int x, int y, float s)
+    {
+        EnsureFonts(s);
+        bool disabled = _disabledReason != null;
+        string label = disabled ? $"已停用：{_disabledReason}" : Mode switch { AutoMode.Dodge => ModeLabels[0], AutoMode.Guard => ModeLabels[1], _ => ModeLabels[2] };
+        bool off = !disabled && Mode == AutoMode.Off;
+        var accent = StateColor(Mode, disabled);
+
+        // fixed geometry: every mode label has the same width, so nothing moves when the mode changes
+        int ph = (int)MathF.Round(28 * s);
+        int textX = (int)MathF.Round(30 * s);
+        int labelW = 0;
+        foreach (var l in ModeLabels) labelW = Math.Max(labelW, TextWidth(_font, l));
+        if (disabled) labelW = Math.Max(labelW, TextWidth(_font, label));
+        int pw = textX + labelW + (int)MathF.Round(12 * s);
+
+        string? tag = null; int tw = 0, gap = (int)MathF.Round(6 * s);
+        if (_debug)
+        {
+            bool flash = _markerFlashUntil > Now;
+            tag = flash ? $"DEBUG  標記 {_marker}" : "DEBUG";
+            tw = TextWidth(_fontSmall, "DEBUG  標記 000") + (int)MathF.Round(16 * s);   // fixed too
+        }
+        int W = pw + (tag != null ? gap + tw : 0) + 2, H = ph + 2;
+        var c = new Canvas(W, H);
+
+        DrawPanel(c, 0.5f, 0.5f, pw - 0.5f, ph + 0.5f, s, accent, off ? 0.45f : 1f);
+        DrawDiamond(c, 18 * s, 1 + ph / 2f, 4.2f * s, accent, !off);
+        DrawText(c, _font, label, textX, 1, labelW + 4, ph, off ? TextOff : TextOn, false);
+
+        if (tag != null)
+        {
+            bool flash = _markerFlashUntil > Now;
+            float tx0 = pw + gap + 0.5f, th = ph * 0.72f, ty0 = 1 + (ph - th) / 2;
+            var red = flash ? (236f, 86f, 100f) : (170f, 56f, 70f);
+            DrawPanel(c, tx0, ty0, tx0 + tw - 1, ty0 + th, s, red, 1f);
+            DrawText(c, _fontSmall, tag, (int)tx0 + (int)(4 * s), (int)ty0, tw - (int)(4 * s), (int)MathF.Ceiling(th), (255, 236, 238), true);
+        }
+
+        // push to the window (premultiplied BGRA)
+        nint screen = GetDC(0);
+        nint mem = CreateCompatibleDC(screen);
+        var bi = new BITMAPINFOHEADER { biSize = (uint)sizeof(BITMAPINFOHEADER), biWidth = W, biHeight = -H, biPlanes = 1, biBitCount = 32 };
+        nint bmp = CreateDIBSection(mem, ref bi, 0, out var bits, 0, 0);
+        if (bmp != 0)
+        {
+            var old = SelectObject(mem, bmp);
+            uint* p = (uint*)bits;
+            for (int i = 0; i < W * H; i++)
+            {
+                uint a = (uint)Math.Clamp((int)(c.A[i] * 255 + 0.5f), 0, 255);
+                uint r = (uint)Math.Clamp((int)(c.R[i] + 0.5f), 0, (int)a);
+                uint g = (uint)Math.Clamp((int)(c.G[i] + 0.5f), 0, (int)a);
+                uint b = (uint)Math.Clamp((int)(c.B[i] + 0.5f), 0, (int)a);
+                p[i] = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+            var dst = new POINT { x = x, y = y };
+            var size = new SIZE { cx = W, cy = H };
+            var src = new POINT { x = 0, y = 0 };
+            var blend = new BLENDFUNCTION { BlendOp = 0, BlendFlags = 0, SourceConstantAlpha = 255, AlphaFormat = 1 /*AC_SRC_ALPHA*/ };
+            UpdateLayeredWindow(hwnd, screen, ref dst, ref size, mem, ref src, 0, ref blend, 2 /*ULW_ALPHA*/);
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+        }
+        DeleteDC(mem);
+        ReleaseDC(0, screen);
+    }
+
     private nint OverlayWndProc(nint hwnd, uint msg, nint wParam, nint lParam)
     {
-        if (msg == 0x000F) // WM_PAINT
-        {
-            var hdc = BeginPaint(hwnd, out var ps);
-            GetClientRect(hwnd, out var rc);
-            FillRect(hdc, ref rc, _keyBrush);
-            SetBkMode(hdc, 1);
-
-            string label; uint accent; uint textColor = Rgb(236, 239, 244); bool hollow = false;
-            if (_disabledReason != null) { label = $"已停用：{_disabledReason}"; accent = Rgb(235, 80, 80); }
-            else switch (Mode)
-            {
-                case AutoMode.Dodge: label = "自動閃避"; accent = Rgb(72, 200, 255); break;
-                case AutoMode.Guard: label = "自動格擋"; accent = Rgb(255, 176, 56); break;
-                default: label = "自動 關閉"; accent = Rgb(130, 136, 148); textColor = Rgb(160, 166, 178); hollow = true; break;
-            }
-
-            const int top = 4, h = 34, padX = 14, dot = 10, gap = 9;
-            SelectObject(hdc, _font);
-            GetTextExtentPoint32W(hdc, label, label.Length, out var ts);
-            int w = padX + dot + gap + ts.cx + padX;
-
-            var bg = CreateSolidBrush(Rgb(20, 22, 28));
-            var border = CreatePen(0, 1, Darken(accent));
-            var oldB = SelectObject(hdc, bg);
-            var oldP = SelectObject(hdc, border);
-            RoundRect(hdc, 0, top, w, top + h, h, h);
-
-            var dotBrush = CreateSolidBrush(hollow ? Rgb(20, 22, 28) : accent);
-            var dotPen = CreatePen(0, 2, accent);
-            SelectObject(hdc, dotBrush);
-            SelectObject(hdc, dotPen);
-            int dy = top + (h - dot) / 2;
-            Ellipse(hdc, padX, dy, padX + dot, dy + dot);
-
-            SetTextColor(hdc, textColor);
-            var tr = new RECT { left = padX + dot + gap, top = top, right = w, bottom = top + h };
-            DrawTextW(hdc, label, -1, ref tr, 0x0020 | 0x0004 | 0x0100); // SINGLELINE | VCENTER | NOCLIP
-
-            if (_debug)
-            {
-                bool flash = _markerFlashUntil > Now;
-                string tag = flash ? $"DEBUG  標記 {_marker}" : "DEBUG";
-                SelectObject(hdc, _fontSmall);
-                GetTextExtentPoint32W(hdc, tag, tag.Length, out var ds);
-                int x0 = w + 8, dh = 24, dt = top + (h - dh) / 2, dw = ds.cx + 20;
-                var dbg = CreateSolidBrush(flash ? Rgb(235, 70, 90) : Rgb(150, 36, 52));
-                var dbgPen = CreatePen(0, 1, Rgb(235, 90, 105));
-                SelectObject(hdc, dbg);
-                SelectObject(hdc, dbgPen);
-                RoundRect(hdc, x0, dt, x0 + dw, dt + dh, dh, dh);
-                SetTextColor(hdc, Rgb(255, 240, 242));
-                var dr = new RECT { left = x0, top = dt, right = x0 + dw, bottom = dt + dh };
-                DrawTextW(hdc, tag, -1, ref dr, 0x0020 | 0x0004 | 0x0001 | 0x0100); // + CENTER
-                SelectObject(hdc, oldB);
-                SelectObject(hdc, oldP);
-                DeleteObject(dbg);
-                DeleteObject(dbgPen);
-            }
-
-            SelectObject(hdc, oldB);
-            SelectObject(hdc, oldP);
-            DeleteObject(bg); DeleteObject(border); DeleteObject(dotBrush); DeleteObject(dotPen);
-            EndPaint(hwnd, ref ps);
-            return 0;
-        }
         if (msg == 0x0014) return 1; // WM_ERASEBKGND
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
-
-    private static uint Darken(uint c) =>
-        Rgb((int)(c & 0xFF) * 3 / 5, (int)((c >> 8) & 0xFF) * 3 / 5, (int)((c >> 16) & 0xFF) * 3 / 5);
 
     private static nint FindGameWindow()
     {
@@ -1265,9 +1423,6 @@ public sealed unsafe class Mod : IMod
         try
         {
             _wndProc = OverlayWndProc;
-            _keyBrush = CreateSolidBrush(KeyColor);
-            _font = CreateFontW(-19, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4 /*ANTIALIASED*/, 0, "Microsoft JhengHei UI");
-            _fontSmall = CreateFontW(-13, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 4 /*ANTIALIASED*/, 0, "Segoe UI");
             var wc = new WNDCLASSEXW
             {
                 cbSize = (uint)Marshal.SizeOf<WNDCLASSEXW>(),
@@ -1278,11 +1433,10 @@ public sealed unsafe class Mod : IMod
             RegisterClassExW(ref wc);
             const uint exStyle = 0x00080000 /*LAYERED*/ | 0x00000020 /*TRANSPARENT*/ | 0x00000008 /*TOPMOST*/
                                  | 0x00000080 /*TOOLWINDOW*/ | 0x08000000 /*NOACTIVATE*/;
-            nint hwnd = CreateWindowExW(exStyle, "GBFRAutoDodgeOverlay", "", 0x80000000 /*POPUP*/, 0, 0, OverlayW, OverlayH, 0, 0, wc.hInstance, 0);
+            nint hwnd = CreateWindowExW(exStyle, "GBFRAutoDodgeOverlay", "", 0x80000000 /*POPUP*/, 0, 0, 1, 1, 0, 0, wc.hInstance, 0);
             if (hwnd == 0) { Write("# overlay: 無法建立視窗"); return; }
-            SetLayeredWindowAttributes(hwnd, KeyColor, 235, 0x1 | 0x2 /*COLORKEY | ALPHA*/);
             bool shown = false;
-            int lastX = int.MinValue, lastY = int.MinValue;
+            int lastX = int.MinValue, lastY = int.MinValue; float lastS = 0;
             while (true)
             {
                 while (PeekMessageW(out var m, 0, 0, 0, 1))
@@ -1296,23 +1450,21 @@ public sealed unsafe class Mod : IMod
                     GetClientRect(game, out var cr);
                     var pt = new POINT { x = 0, y = 0 };
                     ClientToScreen(game, ref pt);
-                    int x = pt.x + 16, y = pt.y + Math.Max(8, (cr.bottom - cr.top) / 40);
-                    if (!shown || x != lastX || y != lastY)
+                    int ch = cr.bottom - cr.top;
+                    float s = Math.Clamp(ch / 1080f, 1f, 2.5f);
+                    int x = pt.x + (int)(14 * s), y = pt.y + (int)(12 * s);
+                    if (!shown || x != lastX || y != lastY || s != lastS || _overlayDirty)
                     {
-                        SetWindowPos(hwnd, -1 /*TOPMOST*/, x, y, OverlayW, OverlayH, 0x0010 /*NOACTIVATE*/ | 0x0040 /*SHOW*/);
-                        lastX = x; lastY = y; shown = true;
-                        _overlayDirty = true;
+                        _overlayDirty = false;
+                        RenderOverlay(hwnd, x, y, s);
+                        if (!shown) { SetWindowPos(hwnd, -1 /*TOPMOST*/, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 /*NOSIZE|NOMOVE|NOACTIVATE*/ | 0x0040 /*SHOW*/); shown = true; }
+                        lastX = x; lastY = y; lastS = s;
                     }
                 }
                 else if (shown && GetForegroundWindow() != hwnd)
                 {
                     ShowWindow(hwnd, 0);
                     shown = false;
-                }
-                if (_overlayDirty && shown)
-                {
-                    _overlayDirty = false;
-                    InvalidateRect(hwnd, 0, true);
                 }
                 Thread.Sleep(50);
             }
