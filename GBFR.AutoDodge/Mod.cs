@@ -199,7 +199,7 @@ public sealed unsafe class Mod : IMod
     private string? _logPath, _startupInfo;
     private volatile bool _ready;
     private volatile string? _disabledReason;
-    private const string Version = "1.0.1";
+    private const string Version = "1.0.3";
     private static long s_base;
 
     public void Start(IModLoaderV1 loaderApi) => Init((IModLoader)loaderApi);
@@ -880,7 +880,14 @@ public sealed unsafe class Mod : IMod
     private bool IsZeroDamageHit(nint hit)
     {
         if (!_skipZeroDamage || hit == 0) return false;
-        try { return *(int*)(hit + HitDamageOffset) <= 0; }
+        try
+        {
+            if (*(int*)(hit + HitDamageOffset) <= 0) return true;
+            // 1.0.3: attack category 0xE (high half of +0xC4) is a damage-free shockwave, e.g. a boss's
+            // enrage burst; its damage field is left over from earlier hits and isn't meaningful.
+            uint category = *(uint*)(hit + 0xC4) >> 16;
+            return category == 0xE;
+        }
         catch { return false; }
     }
 
