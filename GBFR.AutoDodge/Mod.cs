@@ -115,7 +115,7 @@ public sealed unsafe class Mod : IMod
     private double _lastForcedGuard = -100;
     [ThreadStatic] private static nint t_noPerfectComp;
     [ThreadStatic] private static bool t_ringForce;
-    private double _ringGuardChance = 40;
+    private double _ringGuardChance = 30;
     private bool _skipZeroDamage = true;
     private double PerfectGuardReuse = 0.1;   // GuardReuse in the ini
     private IHook<AddStatusFn>? _addStatusHook;
@@ -681,7 +681,7 @@ public sealed unsafe class Mod : IMod
         {
             // Lucifer's Sky Star ring arrives together with a laser; one guard press only covers one
             // of them, so auto-guard leaves the ring to land except for a set share of the time
-            // (RingGuardChance, default 40%), when it is perfect-guarded like a skilled double tap.
+            // (RingGuardChance, default 30%), when it is perfect-guarded like a skilled double tap.
             // A press of the player's own is always left to the game's own rules.
             bool modPress = _lastGuardPress > _lastManualGuard;
             if (!modPress)
@@ -1357,7 +1357,7 @@ public sealed unsafe class Mod : IMod
                 "; 連段時補按格擋鍵的最短間隔（秒）\n" +
                 "GuardTapInterval=0.1\n" +
                 "; 路西法天星的圓圈被自動精準格擋掉的機率（%），其餘照常打中你\n" +
-                "RingGuardChance=40\n" +
+                "RingGuardChance=30\n" +
                 "; 沒有傷害的攻擊（例如 BOSS 狂暴時的震波）不閃避也不格擋\n" +
                 "SkipZeroDamage=true\n" +
                 "\n" +
